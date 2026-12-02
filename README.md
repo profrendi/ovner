@@ -71,6 +71,15 @@ situs tidak ikut pindah ke komputer lain; bookmark, riwayat, dan pengaturan ikut
   video tidak terkena trik sidik jari yang berat. Mode GPU *Hemat* kini hanya memindahkan gambar
   halaman ke CPU; untuk video tetap disarankan *Penuh*.
 
+## Perbaikan 0.8.34 (unduhan Gemini, konfirmasi berlebihan)
+
+Dari log 0.8.33: Claude, pdf24, dan .bat/.ps1/.zip sudah lancar; Gemini hanya PDF/teks yang berhasil. Tes: 123 lulus.
+
+- **Unduhan .zip/.xlsx dari Gemini macet di 0 byte**: unduhan dari pop-up `contribution.usercontent.google.com` dimulai WebView2 lalu tidak pernah menerima data (sebabnya di dalam WebView2 belum diketahui). Kini setiap unduhan WebView2 dari server yang belum menerima satu byte pun dalam 12 detik **diambil alih koneksi Ovner** (dengan cookie dan Referer halaman), lalu dicatat di log.
+- **Simpan/Buang muncul untuk PDF, .txt, .yaml**: event pemeriksaan WebView2 ternyata muncul untuk semua berkas. Konfirmasi kini hanya untuk jenis yang bisa menjalankan kode atau arsip (.exe, .msi, .bat, .cmd, .ps1, .vbs, .js, .jar, .zip, .7z, .rar, .iso, makro Office, dll.).
+- **Berkas dari kode Gemini (`blob:null/…`)** tidak punya asal situs, jadi dulu selalu ditanya. Kini asalnya diambil dari halaman tab (gemini.google.com, tepercaya).
+- **Log**: nama berkas berisi angka "429" tidak lagi ditandai PERINGATAN; halaman gagal karena server (mis. 404) dicatat "server menjawab HTTP 404", bukan "gagal, kode 0".
+
 ## Perbaikan 0.8.33 (berkas program/arsip, pemetaan proses per tab)
 
 Dari log 0.8.32: lampiran Claude (.bat, .ps1), installer pdf24 (.exe), dan arsip Gemini (.zip) mulai diunduh lalu macet di 0%. Tes: 121 lulus.

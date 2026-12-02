@@ -852,6 +852,11 @@ mod imp {
                 let ext = if args.FileExtension(&mut p).is_ok() { take_pwstr(p) } else { String::new() };
                 let mut p = windows::core::PWSTR::null();
                 let path = if args.FilePath(&mut p).is_ok() { take_pwstr(p) } else { String::new() };
+                // Event ini muncul untuk SEMUA berkas (pdf, txt, xlsx juga), bukan hanya yang
+                // berbahaya: berkas biasa dibiarkan seperti semula, tanpa pertanyaan.
+                if !crate::risky_extension(&ext) {
+                    return Ok(());
+                }
                 if trusted(&origin) {
                     let _ = args.SetSuppressDefaultPolicy(true);
                     crate::log(&format!("[unduh] berkas program/arsip ({ext}) dari situs tepercaya {origin}: langsung disimpan"));
@@ -885,6 +890,53 @@ mod imp {
             let _ = deferral.Complete();
         }
         true
+    }
+
+    /// Tajuk Cookie situs untuk `url` (profil WebView2 tab ini), untuk koneksi Ovner sendiri.
+    pub fn get_cookies(webview: &wry::WebView, url: &str, cb: impl FnOnce(String) + 'static) {
+        use webview2_com::GetCookiesCompletedHandler;
+        use webview2_com::Microsoft::Web::WebView2::Win32::*;
+        use webview2_com::take_pwstr;
+        use wry::WebViewExtWindows;
+        let cb = std::cell::RefCell::new(Some(cb));
+        let done = move |cookie: String| {
+            if let Some(f) = cb.borrow_mut().take() {
+                f(cookie);
+            }
+        };
+        let Some(cm) = webview.webview().cast::<ICoreWebView2_2>().ok().and_then(|w| unsafe { w.CookieManager() }.ok()) else {
+            done(String::new());
+            return;
+        };
+        let done = std::rc::Rc::new(done);
+        let d2 = done.clone();
+        let h = GetCookiesCompletedHandler::create(Box::new(move |_r, list| {
+            let mut cookie = String::new();
+            if let Some(list) = list {
+                unsafe {
+                    let mut n = 0u32;
+                    let _ = list.Count(&mut n);
+                    for i in 0..n.min(300) {
+                        if let Ok(c) = list.GetValueAtIndex(i) {
+                            let (mut a, mut b) = (windows::core::PWSTR::null(), windows::core::PWSTR::null());
+                            if c.Name(&mut a).is_ok() && c.Value(&mut b).is_ok() {
+                                if !cookie.is_empty() {
+                                    cookie.push_str("; ");
+                                }
+                                cookie.push_str(&take_pwstr(a));
+                                cookie.push('=');
+                                cookie.push_str(&take_pwstr(b));
+                            }
+                        }
+                    }
+                }
+            }
+            d2(cookie);
+            Ok(())
+        }));
+        if unsafe { cm.GetCookies(&HSTRING::from(url), &h) }.is_err() {
+            done(String::new());
+        }
     }
 
     /// Jawaban untuk unduhan yang ditahan: `take_over` = mesin unduh Ovner yang mengerjakan
@@ -2982,6 +3034,9 @@ mod imp {
     ) {
     }
     pub fn resolve_download(_id: u64, _take_over: bool) {}
+    pub fn get_cookies(_webview: &wry::WebView, _url: &str, cb: impl FnOnce(String) + 'static) {
+        cb(String::new());
+    }
     pub fn on_save_check(_webview: &wry::WebView, _trusted: impl Fn(&str) -> bool + 'static, _cb: impl Fn(DlEvent) + 'static) {}
     pub fn resolve_save_check(_check: u64, _keep: bool) -> bool {
         false
