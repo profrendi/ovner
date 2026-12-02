@@ -272,11 +272,21 @@ pub fn level_of(msg: &str) -> &'static str {
     let has = |w: &[&str]| w.iter().any(|x| m.contains(x));
     if has(&["panic", "galat", "gagal", "error", "tidak bisa", "crash"]) && !has(&["tidak ada yang baru"]) {
         "GALAT"
-    } else if has(&["peringatan", "ditolak", "429", "memantul", "lambat", "tidak menjawab", "hampir habis", "membengkak", "dibatalkan", "dihentikan"]) {
+    } else if has_code(&m, "429") || has(&["peringatan", "ditolak", "memantul", "lambat", "tidak menjawab", "hampir habis", "membengkak", "dibatalkan", "dihentikan"]) {
         "PERINGATAN"
     } else {
         "INFO"
     }
+}
+
+/// `code` muncul sebagai angka utuh (HTTP 429), bukan bagian angka lain (nama berkas
+/// "gemini-code-1796208478429.txt" dulu terbaca sebagai peringatan).
+fn has_code(m: &str, code: &str) -> bool {
+    m.match_indices(code).any(|(i, _)| {
+        let before = m[..i].chars().next_back().is_some_and(|c| c.is_ascii_digit());
+        let after = m[i + code.len()..].chars().next().is_some_and(|c| c.is_ascii_digit());
+        !before && !after
+    })
 }
 
 /// Tingkat sebuah baris log berformat baru ("" untuk baris lama).
@@ -294,6 +304,12 @@ mod tests {
         assert_eq!(redact_secrets("https://s.com/f?sig=zzz"), "https://s.com/f?sig=…");
         assert_eq!(redact_secrets("tanpa tautan 1 & 2"), "tanpa tautan 1 & 2");
         assert_eq!(redact_secrets("https://a.com/?page=2&key="), "https://a.com/?page=2&key=");
+    }
+
+    #[test]
+    fn http_429_only_as_whole_number() {
+        assert_eq!(level_of("[unduh] mulai: gemini-code-1796208478429.txt (0.0 MB)"), "INFO");
+        assert_eq!(level_of("[subtitle] YouTube menjawab HTTP 429"), "PERINGATAN");
     }
 
     #[test]

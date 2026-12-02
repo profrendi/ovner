@@ -376,6 +376,18 @@ fn frames_mapping_allowed(dir: &Path, version: &str) -> bool {
     true
 }
 
+/// Jenis berkas yang bisa menjalankan kode atau menyembunyikan program (dipakai untuk
+/// konfirmasi Simpan/Buang dari situs yang tidak tepercaya).
+pub fn risky_extension(ext: &str) -> bool {
+    const RISKY: [&str; 44] = [
+        "exe", "msi", "msix", "msixbundle", "appx", "appxbundle", "bat", "cmd", "com", "cpl", "dll", "hta", "jar", "js", "jse", "lnk", "msc", "msp",
+        "ps1", "psm1", "psd1", "reg", "scr", "sys", "vb", "vbe", "vbs", "wsf", "wsh", "pif", "application", "inf", "iso", "img", "vhd", "vhdx",
+        "zip", "7z", "rar", "cab", "apk", "docm", "xlsm", "pptm",
+    ];
+    let e = ext.trim_start_matches('.').to_ascii_lowercase();
+    RISKY.contains(&e.as_str())
+}
+
 fn delete_download_files(path: &str) {
     let p = PathBuf::from(path);
     if path.is_empty() {
@@ -724,6 +736,11 @@ enum UserEvent {
     DlUpdate(u64, dlengine::Update),
     /// Koneksi kedua untuk PDF (WinHTTP): kemajuan / hasil.
     PdfRace(u64, RaceMsg),
+    /// Unduhan WebView2 yang macet diambil alih koneksi Ovner: cookie halaman sudah didapat.
+    DlRescue(u64, String),
+    /// Kemajuan (byte) / hasil pengambilalihan itu.
+    DlRescueProgress(u64, u64),
+    DlRescueDone(u64, Result<(u64, String), String>),
     /// Info server unduhan (host, IP, negara, kota, jarak).
     DlServer(u64, Value),
     /// Kabar unduhan video (yt-dlp).
@@ -947,6 +964,8 @@ struct App {
     /// Pemeriksaan berkas program/arsip yang belum dipasangkan ke baris unduhan:
     /// (id pemeriksaan, tab, jalur berkas, ekstensi, asal, sejak).
     pending_confirms: Vec<(u64, u64, String, String, String, Instant)>,
+    /// Unduhan WebView2 yang diambil alih koneksi Ovner karena macet (tanda batal).
+    dl_rescue: HashMap<u64, Arc<std::sync::atomic::AtomicBool>>,
     /// Halaman mirip unduhan yang menunggu server: id → (tab, alamat, sejak).
     dl_waiting: HashMap<u64, (u64, String, Instant)>,
     /// Unduhan mesin Ovner yang dijeda sementara supaya PDF (satu koneksi) dapat seluruh
@@ -1469,9 +1488,16 @@ fn build_tab_view(
     {
         let st = tenv.settings.clone();
         let p_sc = tenv.proxy.clone();
+        let top = page.clone();
         win::on_save_check(
             &wv,
-            move |origin| settings::dl_trusted(&st.borrow().dl_trusted_sites, origin),
+            move |origin| {
+                let s = st.borrow();
+                // Berkas dari bingkai terisolasi (Gemini: "blob:null/…") tidak punya asal: pakai
+                // halaman tab tempat tombol unduh diklik.
+                let opaque = origin.is_empty() || origin == "null" || origin.starts_with("blob:null") || origin.starts_with("data:");
+                settings::dl_trusted(&s.dl_trusted_sites, origin) || (opaque && settings::dl_trusted(&s.dl_trusted_sites, &top.borrow()))
+            },
             move |ev| send(&p_sc, UserEvent::Download(id, ev)),
         );
     }
@@ -4967,6 +4993,119 @@ impl App {
         }
     }
 
+    /// Unduhan WebView2 dari server yang 0 byte selama `RESCUE_AFTER` (terlihat di unduhan dari
+    /// pop-up Gemini: mulai, lalu diam selamanya) diambil alih koneksi Ovner sendiri dengan cookie
+    /// halaman, seperti mesin unduh.
+    fn rescue_stalled(&mut self) {
+        let due: Vec<(u64, u64, String)> = self
+            .downloads
+            .iter()
+            .filter(|d| {
+                d.state == "progress"
+                    && !d.engine
+                    && !d.video
+                    && d.received <= 0
+                    && (d.url.starts_with("https://") || d.url.starts_with("http://"))
+                    && !engine_unsafe_host(&d.url)
+                    && !self.dl_rescue.contains_key(&d.id)
+                    && !self.dl_jobs.contains_key(&d.id)
+                    && self.dl_meta.get(&d.id).is_some_and(|m| !m.pdf && m.confirm.is_none() && !m.connecting && m.started.is_some_and(|t| t.elapsed() >= RESCUE_AFTER))
+            })
+            .map(|d| (d.id, d.tab, d.url.clone()))
+            .collect();
+        for (id, tab, url) in due {
+            let wv = self
+                .tab_index(tab)
+                .and_then(|i| self.tabs[i].webview.as_ref())
+                .or_else(|| self.tabs.get(self.active).and_then(|t| t.webview.as_ref()))
+                .or_else(|| self.tabs.iter().find_map(|t| t.webview.as_ref()));
+            let Some(wv) = wv else { continue };
+            self.dl_rescue.insert(id, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            let p = self.proxy.clone();
+            win::get_cookies(wv, &url, move |c| send(&p, UserEvent::DlRescue(id, c)));
+        }
+    }
+
+    fn rescue_start(&mut self, id: u64, cookie: String) {
+        let Some(flag) = self.dl_rescue.get(&id).cloned() else { return };
+        let Some(pos) = self.downloads.iter().rposition(|d| d.id == id) else { return };
+        if self.downloads[pos].state != "progress" || self.downloads[pos].received > 0 {
+            // Sementara itu WebView2 mulai menerima data: biarkan.
+            self.dl_rescue.remove(&id);
+            return;
+        }
+        let (tab, url, path, name) = {
+            let d = &self.downloads[pos];
+            (d.tab, d.url.clone(), d.path.clone(), d.name.clone())
+        };
+        let (ua, referer) = self
+            .tab_index(tab)
+            .map(|i| (self.tabs[i].webview.as_ref().map(win::user_agent).unwrap_or_default(), self.tabs[i].page.borrow().clone()))
+            .unwrap_or_default();
+        let mut headers = Vec::new();
+        if !cookie.is_empty() {
+            headers.push(("Cookie".to_string(), cookie));
+        }
+        if referer.starts_with("http") {
+            headers.push(("Referer".to_string(), referer));
+        }
+        let req = dlengine::Request { url: url.clone(), user_agent: ua, headers, if_range: None, wait_secs: 0 };
+        log(&format!("[unduh] PERINGATAN: WebView2 tidak menerima data selama {} detik, diambil alih koneksi Ovner: {name}", RESCUE_AFTER.as_secs()));
+        // Unduhan WebView2 dibatalkan; kabar "selesai/gagal"-nya diabaikan (dl_forced).
+        self.dl_forced.insert(id);
+        win::cancel_download(id);
+        if let Some(i) = self.tab_index(tab) {
+            self.tabs[i].downloads_live = self.tabs[i].downloads_live.saturating_sub(1);
+        }
+        self.close_finished_popup(tab);
+        {
+            let d = &mut self.downloads[pos];
+            d.engine = true;
+            d.conns = 1;
+        }
+        let target = if path.is_empty() { download_dir_of(&self.settings.borrow()).join(&name) } else { PathBuf::from(&path) };
+        let target = dlengine::unique_path(&target);
+        let p = self.proxy.clone();
+        std::thread::spawn(move || {
+            let p2 = p.clone();
+            let r = dlengine::fetch_whole(&req, &target, false, &flag, move |g| send(&p2, UserEvent::DlRescueProgress(id, g)));
+            if r.is_err() {
+                let _ = std::fs::remove_file(&target);
+            }
+            send(&p, UserEvent::DlRescueDone(id, r.map(|n| (n, target.display().to_string()))));
+        });
+        self.refresh_pages("downloads");
+        self.last_render_key.clear();
+        self.render();
+    }
+
+    fn rescue_done(&mut self, id: u64, r: Result<(u64, String), String>) {
+        self.dl_rescue.remove(&id);
+        if let Some(d) = self.downloads.iter_mut().rev().find(|d| d.id == id) {
+            match r {
+                Ok((n, path)) => {
+                    d.state = "done".into();
+                    d.received = n as i64;
+                    if d.total <= 0 {
+                        d.total = n as i64;
+                    }
+                    d.name = Path::new(&path).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| d.name.clone());
+                    d.path = path;
+                }
+                Err(e) => {
+                    d.state = "failed".into();
+                    d.error = e;
+                }
+            }
+            d.speed = 0;
+        }
+        self.save_downloads();
+        self.update_priority();
+        self.refresh_pages("downloads");
+        self.last_render_key.clear();
+        self.render();
+    }
+
     fn download_action(&mut self, kind: &str, id: u64) {
         let Some(pos) = self.downloads.iter().position(|d| d.id == id) else { return };
         let path = self.downloads[pos].path.clone();
@@ -5009,6 +5148,13 @@ impl App {
                 self.refresh_pages("downloads");
                 self.last_render_key.clear();
                 self.render();
+            }
+            "dl-cancel" if self.dl_rescue.contains_key(&id) => {
+                // Sedang diambil alih koneksi Ovner: hentikan koneksinya.
+                if let Some(f) = self.dl_rescue.get(&id) {
+                    f.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                self.dl_meta.entry(id).or_default().user_cancel = true;
             }
             "dl-cancel" if self.dl_meta.get(&id).is_some_and(|m| m.confirm.is_some()) => {
                 // Masih menunggu Simpan/Buang: batal = buang.
@@ -5440,6 +5586,7 @@ impl App {
             self.render();
         }
         self.apply_pending_confirms();
+        self.rescue_stalled();
         // Peta proses per tab dijaga tetap segar (paling sering tiap 25 detik): dipakai rapikan
         // RAM per renderer dan untuk memisahkan proses toolbar di log/diagnostik.
         if self.frames_at.elapsed() >= Duration::from_secs(25) {
@@ -8479,6 +8626,8 @@ fn background_update_check(p: EventLoopProxy<UserEvent>, s: &Settings, delay: u6
 /// Siapkan daftar filter sesuai setelan lalu susun ulang mesinnya di latar bila berubah:
 /// buang daftar yang tidak dipakai, unduh yang belum ada, dan (bila otomatis) perbarui yang
 /// lebih tua dari seminggu.
+/// Unduhan WebView2 yang belum menerima satu byte pun selama ini diambil alih koneksi Ovner.
+const RESCUE_AFTER: Duration = Duration::from_secs(12);
 /// Tab yang ditinggal baru ditangguhkan setelah tersembunyi selama ini.
 const SUSPEND_DELAY: Duration = Duration::from_secs(60);
 /// Pembuka pop-up dilindungi dari penangguhan/tidur selama ini setelah pop-up dibuka.
@@ -9557,6 +9706,7 @@ fn main() {
         dl_cancelled: HashSet::new(),
         dl_forced: HashSet::new(),
         pending_confirms: Vec::new(),
+        dl_rescue: HashMap::new(),
         dl_waiting: HashMap::new(),
         dl_yield: HashSet::new(),
         dl_no_yield: HashSet::new(),
@@ -9880,6 +10030,19 @@ fn main() {
                 UserEvent::DlProbe(id, tab, req, path, res) => app.on_dl_probe(id, tab, req, path, res),
                 UserEvent::DlUpdate(id, u) => app.on_dl_update(id, u),
                 UserEvent::PdfRace(id, m) => app.on_pdf_race(id, m),
+                UserEvent::DlRescue(id, cookie) => app.rescue_start(id, cookie),
+                UserEvent::DlRescueProgress(id, got) => {
+                    if let Some(d) = app.downloads.iter_mut().rev().find(|d| d.id == id) {
+                        d.received = got as i64;
+                    }
+                    if app.dl_render_at.elapsed() >= Duration::from_millis(900) {
+                        app.dl_render_at = Instant::now();
+                        app.refresh_pages("downloads");
+                        app.last_render_key.clear();
+                        app.render();
+                    }
+                }
+                UserEvent::DlRescueDone(id, r) => app.rescue_done(id, r),
                 UserEvent::DlServer(id, info) => {
                     app.dl_meta.entry(id).or_default().server = info;
                     app.last_render_key.clear();
@@ -10129,6 +10292,8 @@ fn main() {
                                 // ditangguhkan atau ditinggal saat memuat (Gmail). Bukan galat.
                                 let note = if ok {
                                     String::new()
+                                } else if status < 0 {
+                                    format!(" (server menjawab HTTP {}: halaman tidak ada/ditolak situsnya)", -status)
                                 } else if status == 9 || status == 14 {
                                     format!(" (terputus/dihentikan, kode {status})")
                                 } else {
@@ -10308,6 +10473,16 @@ mod pdf_key_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn risky_types_only() {
+        for e in [".exe", "zip", ".PS1", ".bat", ".msi"] {
+            assert!(risky_extension(e), "{e}");
+        }
+        for e in [".pdf", ".txt", ".yaml", ".xlsx", ".jpg", ""] {
+            assert!(!risky_extension(e), "{e}");
+        }
+    }
+
     #[test]
     fn process_mapping_recovers_after_update() {
         let d = std::env::temp_dir().join(format!("ovner-frames-{}", std::process::id()));

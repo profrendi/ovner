@@ -315,11 +315,18 @@ pub fn on_navigation_completed(wv: &wry::WebView, cb: impl Fn(bool, i32) + 'stat
         if let Some(a) = args {
             let mut ok = BOOL(0);
             let mut status = COREWEBVIEW2_WEB_ERROR_STATUS(0);
+            let mut http = 0i32;
             unsafe {
                 let _ = a.IsSuccess(&mut ok);
                 let _ = a.WebErrorStatus(&mut status);
+                if let Ok(a2) = a.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
+                    let _ = a2.HttpStatusCode(&mut http);
+                }
             }
-            cb(ok.as_bool(), status.0);
+            // Gagal tanpa galat jaringan (kode 0) tetapi server menjawab ≥ 400: kirim sebagai
+            // angka negatif (-404), supaya log menyebut "HTTP 404" alih-alih "kode 0".
+            let code = if !ok.as_bool() && status.0 == 0 && http >= 400 { -http } else { status.0 };
+            cb(ok.as_bool(), code);
         }
         Ok(())
     }));
