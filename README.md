@@ -71,6 +71,16 @@ situs tidak ikut pindah ke komputer lain; bookmark, riwayat, dan pengaturan ikut
   video tidak terkena trik sidik jari yang berat. Mode GPU *Hemat* kini hanya memindahkan gambar
   halaman ke CPU; untuk video tetap disarankan *Penuh*.
 
+## Perbaikan 0.8.32 (unduhan dari situs AI, pdf24, WA/Telegram Web)
+
+Dari log dan diagnostik PC kantor (30 Nov–2 Des). Tes: 119 lulus.
+
+- **Unduhan lampiran ChatGPT/Gemini/Claude dan pdf24 tidak terjadi apa-apa**: situs ini membuka pop-up kosong dulu, lalu menyiapkan berkasnya di tab asal. Ovner langsung menangguhkan tab asal begitu pop-up tampil, jadi berkas tidak pernah selesai dan pop-up tetap kosong tanpa galat. Kini tab yang ditinggal baru ditangguhkan setelah 1 menit, dan tab yang baru membuka pop-up dilindungi 2 menit dari penangguhan dan tidur.
+- **Telegram/WhatsApp Web**: berkasnya dilayani skrip situs (service worker), jadi mesin unduh Ovner tidak bisa mengambilnya ulang dari server. Situs ini kini selalu diunduh WebView2. Untuk situs lain, mesin unduh Ovner hanya mengambil alih bila ukuran dari server sama dengan yang dilaporkan halaman.
+- **Log unduhan lengkap**: setiap unduhan yang dimulai dicatat (nama, ukuran, dibuat halaman atau dari server, dari tab atau pop-up), dan pop-up yang masih kosong setelah 20 detik dicatat sebagai PERINGATAN. Unduhan yang "tidak terjadi apa-apa" kini terlihat di log.
+- **Galat palsu Gmail ("gagal, kode 9")**: pemuatan yang terputus karena tab ditinggal/ditangguhkan dicatat sebagai "terputus", bukan galat.
+- **Pagi hari di jaringan kantor**: saat halaman login FortiGate mencegat HTTPS, pemeriksaan daftar filter dan versi WebView2 kini dicatat sebagai peringatan satu baris (bukan puluhan baris galat), dan dicoba lagi 15 menit kemudian.
+
 ## Perbaikan 0.8.31 (dari log Windows 10 IoT LTSC)
 
 Berdasarkan diagnostik, log, dan sesi dari PC LTSC. Tes: 118 lulus.
