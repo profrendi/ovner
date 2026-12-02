@@ -13,6 +13,7 @@ use crate::settings::Settings;
 const CONTENT_JS: &str = include_str!("ui/content.js");
 const FARBLE_JS: &str = include_str!("ui/farble.js");
 const PRIVACY_JS: &str = include_str!("ui/privacy.js");
+const SITES_JS: &str = include_str!("ui/sites.js");
 /// Dark Reader (MIT, darkreader.org), diperkecil dan dibungkus supaya selalu jadi global.
 pub const DARKREADER_JS: &str = include_str!("ui/darkreader.js");
 const DARKFILTER_JS: &str = include_str!("ui/darkfilter.js");
@@ -267,10 +268,27 @@ pub fn page_scripts(s: &Settings, session: u64, private: bool) -> String {
         "videoBtn": s.video_button,
         "videoNever": s.video_button_never,
         "lang": crate::i18n::resolve(&s.language).code(),
+        // Perlakuan situs AI dan YouTube (ui/sites.js).
+        "sites": sites_cfg(s),
         // Tab privat memakai kunci berbeda supaya tidak bisa dicocokkan dengan tab biasa.
         "key": format!("{:016x}", session ^ if private { 0x9e37_79b9_7f4a_7c15 } else { 0 }),
     });
-    format!("(function(){{try{{Object.defineProperty(window,'__ovnerCfg',{{value:{cfg},configurable:false}});}}catch(e){{}}}})();\n{CONTENT_JS}\n{PRIVACY_JS}\n{FARBLE_JS}")
+    format!("(function(){{try{{Object.defineProperty(window,'__ovnerCfg',{{value:{cfg},configurable:false}});}}catch(e){{}}}})();\n{CONTENT_JS}\n{SITES_JS}\n{PRIVACY_JS}\n{FARBLE_JS}")
+}
+
+/// Bagian `sites` dari `__ovnerCfg`: daftar situs AI dan fitur YouTube yang menyala.
+fn sites_cfg(s: &Settings) -> serde_json::Value {
+    json!({
+        "ai": s.ai_sites,
+        "aiLazy": s.ai_lazy_render,
+        "yt": {
+            "sb": s.yt_sponsorblock,
+            "ryd": s.yt_ryd,
+            "dearrow": s.yt_dearrow,
+            "orig": s.yt_original_audio,
+            "mpv": s.yt_light_player && cfg!(windows),
+        },
+    })
 }
 
 /// Dekoder GPU sudah dilaporkan halaman pada sesi ini (halaman berikutnya tidak memeriksa lagi).

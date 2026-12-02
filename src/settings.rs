@@ -310,6 +310,30 @@ pub struct Settings {
     pub yt_block_aac: bool,
     /// Matikan normalisasi volume YouTube (volume video = posisi slider).
     pub yt_no_loudness: bool,
+    /// YouTube: lewati bagian sponsor (SponsorBlock), kategori di `yt_sb_categories`.
+    pub yt_sponsorblock: bool,
+    pub yt_sb_categories: Vec<String>,
+    /// YouTube: tampilkan jumlah dislike (Return YouTube Dislike).
+    pub yt_ryd: bool,
+    /// YouTube: judul dari komunitas DeArrow (tanpa clickbait).
+    pub yt_dearrow: bool,
+    /// YouTube: pakai audio asli, bukan sulih suara otomatis.
+    pub yt_original_audio: bool,
+    /// YouTube: tombol "Putar di pemutar ringan" (mpv + yt-dlp) di pemutar.
+    pub yt_light_player: bool,
+    /// Situs AI yang mendapat perlakuan hemat di bawah.
+    pub ai_sites: Vec<String>,
+    /// Situs AI: blokir skrip pemantau/telemetri pihak ketiga.
+    pub ai_block_telemetry: bool,
+    /// Situs AI: pesan lama tidak digambar selagi di luar layar (content-visibility).
+    pub ai_lazy_render: bool,
+    /// Situs AI: minta situs mengurangi animasi (prefers-reduced-motion).
+    pub ai_reduce_motion: bool,
+    /// Situs AI: tab tersembunyi yang membengkak melebihi `ai_reload_mb` dimuat ulang.
+    pub ai_reload_bloated: bool,
+    pub ai_reload_mb: u32,
+    /// Catat rincian RAM tab terbesar (heap JavaScript, elemen, frame) di log.
+    pub tab_anatomy: bool,
     /// Dekoder GPU yang terdeteksi di komputer ini ("h264=1;vp9=1;av1=0"; kosong = belum diperiksa).
     pub codec_hw: String,
     /// `youtube_h264` sudah dipindahkan ke `yt_codec`.
@@ -373,6 +397,19 @@ impl Default for Settings {
             yt_block_opus: false,
             yt_block_aac: false,
             yt_no_loudness: false,
+            yt_sponsorblock: true,
+            yt_sb_categories: DEFAULT_SB_CATEGORIES.iter().map(|c| c.to_string()).collect(),
+            yt_ryd: true,
+            yt_dearrow: false,
+            yt_original_audio: true,
+            yt_light_player: true,
+            ai_sites: DEFAULT_AI_SITES.iter().map(|h| h.to_string()).collect(),
+            ai_block_telemetry: true,
+            ai_lazy_render: true,
+            ai_reduce_motion: true,
+            ai_reload_bloated: false,
+            ai_reload_mb: 450,
+            tab_anatomy: true,
             codec_hw: String::new(),
             yt_codec_migrated: false,
             language: "auto".into(),
@@ -628,6 +665,22 @@ impl Settings {
 }
 
 /// `host` (atau domain induknya) ada di daftar.
+/// Situs AI bawaan (urut abjad, seperti hasil `normalize`).
+pub const DEFAULT_AI_SITES: [&str; 8] = [
+    "chat.deepseek.com",
+    "chat.openai.com",
+    "chatgpt.com",
+    "claude.ai",
+    "copilot.microsoft.com",
+    "gemini.google.com",
+    "grok.com",
+    "perplexity.ai",
+];
+
+/// Kategori SponsorBlock yang dikenal dan yang dilewati secara bawaan.
+pub const SB_CATEGORIES: [&str; 8] = ["filler", "interaction", "intro", "music_offtopic", "outro", "preview", "selfpromo", "sponsor"];
+pub const DEFAULT_SB_CATEGORIES: [&str; 3] = ["interaction", "selfpromo", "sponsor"];
+
 /// Situs tepercaya bawaan untuk berkas program/arsip: situs AI (lampiran yang dibuat AI dan
 /// berkas Gemini di usercontent.google.com), Telegram/WhatsApp Web, pdf24, GitHub.
 pub const DEFAULT_DL_TRUSTED: [&str; 10] = [
@@ -902,6 +955,11 @@ impl Settings {
         self.keep_live_tabs = self.keep_live_tabs.min(30);
         self.sleep_minimized_secs = self.sleep_minimized_secs.clamp(30, 60 * 60);
         self.bloat_mb = self.bloat_mb.clamp(200, 16_000);
+        self.ai_reload_mb = self.ai_reload_mb.clamp(200, 4_000);
+        // Kategori SponsorBlock: hanya nama yang dikenal, urut, tanpa ganda.
+        self.yt_sb_categories.retain(|c| SB_CATEGORIES.contains(&c.as_str()));
+        self.yt_sb_categories.sort();
+        self.yt_sb_categories.dedup();
         self.trim_every_minutes = self.trim_every_minutes.min(24 * 60);
         self.renderer_process_limit = self.renderer_process_limit.min(64);
         for list in [
@@ -917,6 +975,7 @@ impl Settings {
             &mut self.pdf_show_sites,
             &mut self.pdf_download_sites,
             &mut self.dl_trusted_sites,
+            &mut self.ai_sites,
         ] {
             *list = list.iter().map(|h| norm_host(h)).filter(|h| !h.is_empty()).collect();
             list.sort();

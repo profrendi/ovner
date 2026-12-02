@@ -469,6 +469,118 @@ pub fn ensure_tools(data: &Path, needs: Needs, note: &dyn Fn(&str)) -> Result<()
     Ok(())
 }
 
+// ───────────────────────── pemutar ringan (mpv) ─────────────────────────
+
+/// mpv resmi (build Windows x86_64 dari rilis GitHub mpv-player) dan SHA-256 arsipnya: versi
+/// dipatok supaya berkas yang dijalankan selalu sama dengan yang sudah diperiksa.
+pub const MPV_URL: &str = "https://github.com/mpv-player/mpv/releases/download/v0.41.0/mpv-v0.41.0-x86_64-w64-mingw32.zip";
+const MPV_SHA256: &str = "a49811c0752c108b8260636f9c6f6fcb97406641c98b30f1e7b500dfb20177de";
+
+pub fn mpv_dir(data: &Path) -> PathBuf {
+    tools_dir(data).join("mpv")
+}
+
+pub fn mpv(data: &Path) -> PathBuf {
+    mpv_dir(data).join(if cfg!(windows) { "mpv.exe" } else { "mpv" })
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn find_ext(dir: &Path, ext: &str) -> Option<PathBuf> {
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if let Some(f) = find_ext(&p, ext) {
+                return Some(f);
+            }
+        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case(ext)) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Pastikan mpv ada dan bisa dijalankan (diunduh ke `tools/mpv` bila belum). Memblokir.
+pub fn ensure_mpv(data: &Path, note: &dyn Fn(&str)) -> Result<(), String> {
+    let _guard = TOOLS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let exe = mpv(data);
+    if exe.exists() {
+        match runs(&exe, "--version") {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                crate::log(&format!("mpv dipasang ulang: {e}"));
+                let _ = std::fs::remove_dir_all(mpv_dir(data));
+            }
+        }
+    }
+    if !cfg!(windows) {
+        return Err("mpv hanya dipasang otomatis di Windows".into());
+    }
+    let dir = tools_dir(data);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let zip = dir.join("mpv.zip.download");
+    let work = dir.join("mpv-extract");
+    let r = fetch_any(&[MPV_URL], &zip, "mpv", note)
+        .and_then(|_| {
+            let sum = sha256_file(&zip)?;
+            if sum != MPV_SHA256 {
+                return Err(format!("arsip mpv tidak cocok dengan checksum yang diharapkan ({sum})"));
+            }
+            note("mpv (membuka arsip)");
+            let a = work.join("a");
+            unzip(&zip, &a)?;
+            // Arsip rilis mpv berisi zip lagi (build mingw) yang memuat mpv.exe.
+            let bin = match find_file(&a, "mpv.exe") {
+                Some(f) => f,
+                None => {
+                    let inner = find_ext(&a, "zip").ok_or("arsip mpv tidak berisi mpv.exe")?;
+                    let b = work.join("b");
+                    unzip(&inner, &b)?;
+                    find_file(&b, "mpv.exe").ok_or("mpv.exe tidak ditemukan di arsip")?
+                }
+            };
+            let folder = bin.parent().ok_or("arsip mpv aneh")?.to_path_buf();
+            let target = mpv_dir(data);
+            let _ = std::fs::remove_dir_all(&target);
+            std::fs::rename(&folder, &target).map_err(|e| format!("mpv tidak bisa dipindahkan: {e}"))
+        })
+        .and_then(|_| runs(&mpv(data), "--version").map(|v| crate::log(&format!("mpv siap: {}", v.trim()))));
+    let _ = std::fs::remove_dir_all(&work);
+    let _ = std::fs::remove_file(&zip);
+    if r.is_err() {
+        let _ = std::fs::remove_dir_all(mpv_dir(data));
+    }
+    r
+}
+
+/// Siapkan yt-dlp, Deno, dan mpv, lalu buka video YouTube `id` di mpv mulai detik `at`.
+/// Memblokir sampai mpv berjalan; proses mpv dikembalikan untuk ditunggu pemanggil.
+pub fn launch_mpv(data: &Path, id: &str, at: u64, codec_hw: &str, note: &dyn Fn(&str)) -> Result<Child, String> {
+    ensure_tools(data, Needs { ffmpeg: false, deno: true }, note)?;
+    ensure_mpv(data, note)?;
+    let d = deno(data);
+    let deno_s = d.exists().then(|| d.to_string_lossy().into_owned());
+    let args = crate::sites::mpv_args(id, at, &ytdlp(data).to_string_lossy(), deno_s.as_deref(), codec_hw);
+    let mut cmd = Command::new(mpv(data));
+    cmd.args(&args).arg("--msg-level=all=error").current_dir(mpv_dir(data)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    hide_window(&mut cmd);
+    cmd.spawn().map_err(|e| format!("mpv tidak bisa dijalankan: {e}"))
+}
+
 /// Argumen yt-dlp untuk komponen yang tersedia (ffmpeg dan Deno milik Ovner).
 pub fn tool_args(data: &Path) -> Vec<std::ffi::OsString> {
     let mut a: Vec<std::ffi::OsString> = Vec::new();
