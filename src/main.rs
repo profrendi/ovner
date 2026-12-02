@@ -317,6 +317,35 @@ fn unique_sorted_path(s: &Settings, path: &str) -> String {
     free_download_path(&placed).display().to_string()
 }
 
+/// Situs yang berkasnya dibuat/dilayani skrip halaman (service worker, kunci sesi): alamat
+/// unduhannya tidak bisa diminta ulang dari luar, jadi selalu diunduh WebView2.
+fn engine_unsafe_host(url: &str) -> bool {
+    const HOSTS: [&str; 4] = ["web.telegram.org", "web.whatsapp.com", "mail.google.com", "outlook.office.com"];
+    host_of(url).is_some_and(|h| HOSTS.iter().any(|x| h == *x || h.ends_with(&format!(".{x}"))))
+}
+
+/// Jenis alamat unduhan untuk log: berkas dibuat halaman (blob/data) atau dari server.
+fn dl_source_kind(url: &str) -> &'static str {
+    if url.starts_with("blob:") {
+        "dibuat halaman (blob)"
+    } else if url.starts_with("data:") {
+        "dibuat halaman (data)"
+    } else if url.starts_with("https://") || url.starts_with("http://") {
+        "dari server"
+    } else {
+        "lain"
+    }
+}
+
+/// Penjelasan singkat galat jaringan untuk log.
+fn net_hint(e: &str) -> &'static str {
+    if e.contains("0x800C0019") || e.to_lowercase().contains("certificate") {
+        "sertifikat ditolak: biasanya jaringan kantor masih meminta login (FortiGate)"
+    } else {
+        "jaringan belum siap"
+    }
+}
+
 fn delete_download_files(path: &str) {
     let p = PathBuf::from(path);
     if path.is_empty() {
@@ -744,6 +773,15 @@ struct Tab {
     /// Tab pop-up yang hanya memicu unduhan (halamannya kosong): ditutup saat unduhannya
     /// selesai, seperti Chrome.
     close_after_dl: bool,
+    /// Tab pembuka pop-up ini (0 = bukan pop-up) dan kapan pop-up dibuat. Selama pop-up masih
+    /// muda, pembukanya tidak ditangguhkan/ditidurkan: banyak situs (ChatGPT, Gemini, Claude,
+    /// pdf24) membuka pop-up kosong dulu, lalu menyiapkan berkas di tab pembuka.
+    opener: u64,
+    popup_at: Option<Instant>,
+    /// Pop-up kosong yang tidak menjadi halaman/unduhan sudah dicatat di log.
+    popup_warned: bool,
+    /// Sejak kapan tab ini tersembunyi (penangguhan ditunda `SUSPEND_DELAY`).
+    hidden_at: Option<Instant>,
     /// Perekam masalah halaman menyala untuk tab ini.
     recording: bool,
     rec_hooked: bool,
@@ -1384,6 +1422,7 @@ fn build_tab_view(
             // Mesin unduh Ovner hanya untuk berkas besar dari http(s) biasa.
             let s = dl_settings.borrow();
             s.dl_engine
+                && !engine_unsafe_host(url)
                 && total >= s.dl_min_mb as i64 * 1_048_576
                 && total > 0
                 && (url.starts_with("https://") || url.starts_with("http://"))
@@ -2036,6 +2075,10 @@ impl App {
             recent_urls: Vec::new(),
             popup: false,
             close_after_dl: false,
+            opener: 0,
+            popup_at: None,
+            popup_warned: false,
+            hidden_at: None,
             recording: false,
             rec_hooked: false,
             downloads_live: 0,
@@ -2161,6 +2204,8 @@ impl App {
             t.webview = Some(p.webview);
             t.script_gen = self.script_gen;
             t.popup = true;
+            t.opener = p.opener;
+            t.popup_at = Some(Instant::now());
             let at = self.tab_index(p.opener).map(|k| k + 1).unwrap_or(self.tabs.len()).min(self.tabs.len());
             self.tabs.insert(at, t);
             if at <= self.active && self.active + 1 < self.tabs.len() {
@@ -2255,6 +2300,7 @@ impl App {
                 let on = j == i || Some(j) == partner;
                 if on {
                     t.media_hidden_at = None;
+                    t.hidden_at = None;
                     let _ = wv.set_bounds(rects[j]);
                     win::resume(wv);
                     t.suspended = false;
@@ -2271,12 +2317,14 @@ impl App {
                         if media_policy == "timer" && t.media_hidden_at.is_none() {
                             t.media_hidden_at = Some(now);
                         }
-                    } else if suspend && can_suspend[j] && !t.loading && t.downloads_live == 0 {
+                    } else if suspend && can_suspend[j] && !t.loading && t.downloads_live == 0 && t.hidden_at.is_none() {
+                        // Ditangguhkan nanti (suspend_hidden_due), bukan saat ini juga: halaman
+                        // yang baru ditinggal sering masih bekerja (menyiapkan unduhan untuk
+                        // pop-up, mengirim formulir).
                         if playing {
                             pause_media(wv);
                         }
-                        win::try_suspend(wv);
-                        t.suspended = true;
+                        t.hidden_at = Some(now);
                     }
                 }
             }
@@ -2496,7 +2544,7 @@ impl App {
             return;
         }
         let mut n = 0;
-        let can_suspend: Vec<bool> = self.tabs.iter().map(|t| self.may_suspend(t)).collect();
+        let can_suspend: Vec<bool> = self.tabs.iter().map(|t| self.may_suspend(t) && !self.opener_busy(t.id)).collect();
         for (k, t) in self.tabs.iter_mut().enumerate() {
             let Some(wv) = &t.webview else { continue };
             if t.suspended || t.downloads_live > 0 || t.loading || !can_suspend[k] {
@@ -2862,6 +2910,9 @@ impl App {
         if t.downloads_live > 0 {
             return Some("mengunduh");
         }
+        if self.opener_busy(t.id) {
+            return Some("pop-up baru dibuka");
+        }
         if playing_audio(wv) && self.settings.borrow().background_media != "pause" {
             return Some("memutar suara");
         }
@@ -2938,6 +2989,68 @@ impl App {
         self.save_session();
         if let Some(k) = self.tabs.iter().position(|t| t.url == list_url) {
             self.push_page_state(k);
+        }
+    }
+
+    /// Tab `id` baru saja membuka pop-up (kurang dari `OPENER_GUARD`): halaman pembuka mungkin
+    /// masih menyiapkan berkas atau isi untuk pop-up itu, jadi jangan dibekukan/ditidurkan.
+    fn opener_busy(&self, id: u64) -> bool {
+        self.tabs.iter().any(|t| t.opener == id && t.popup_at.is_some_and(|at| at.elapsed() < OPENER_GUARD))
+    }
+
+    /// Tab yang sudah tersembunyi lebih dari `SUSPEND_DELAY` ditangguhkan (setelan
+    /// "Tangguhkan tab di belakang"). Dulu langsung saat ditinggal, sehingga halaman yang sedang
+    /// menyiapkan unduhan untuk pop-up berhenti di tengah jalan.
+    fn suspend_hidden_due(&mut self) {
+        if !self.settings.borrow().suspend_hidden_tabs {
+            return;
+        }
+        let due: Vec<usize> = (0..self.tabs.len())
+            .filter(|&j| {
+                let t = &self.tabs[j];
+                t.webview.is_some()
+                    && !t.suspended
+                    && t.hidden_at.is_some_and(|h| h.elapsed() >= SUSPEND_DELAY)
+                    && !self.is_shown(j)
+                    && !t.loading
+                    && t.downloads_live == 0
+                    && self.may_suspend(t)
+                    && !self.opener_busy(t.id)
+            })
+            .collect();
+        let policy = self.settings.borrow().background_media.clone();
+        for j in due {
+            let t = &mut self.tabs[j];
+            let Some(wv) = &t.webview else { continue };
+            if playing_audio(wv) && policy != "pause" {
+                continue;
+            }
+            win::try_suspend(wv);
+            t.suspended = true;
+            t.hidden_at = None;
+        }
+    }
+
+    /// Pop-up yang tetap kosong (tidak menjadi halaman maupun unduhan) dicatat sekali, supaya
+    /// unduhan yang "tidak terjadi apa-apa" terlihat di log.
+    fn watch_popups(&mut self) {
+        for t in self.tabs.iter_mut() {
+            if !t.popup || t.popup_warned || t.downloads_live > 0 || t.close_after_dl {
+                continue;
+            }
+            let Some(at) = t.popup_at else { continue };
+            if at.elapsed() < POPUP_BLANK_WARN {
+                continue;
+            }
+            let url = t.webview.as_ref().and_then(|w| w.url().ok()).unwrap_or_else(|| t.url.clone());
+            if is_newtab(&url) {
+                t.popup_warned = true;
+                log(&format!(
+                    "[tab] PERINGATAN: pop-up masih kosong setelah {} detik (pembuka tab #{}); bila ini tombol unduh, unduhannya tidak dimulai oleh halaman",
+                    POPUP_BLANK_WARN.as_secs(),
+                    t.opener
+                ));
+            }
         }
     }
 
@@ -3379,6 +3492,12 @@ impl App {
             }
             win::DlEvent::Started { id, url, path, total } => {
                 self.dl_waiting.remove(&id);
+                {
+                    let from = self.tab_index(tab).map(|i| if self.tabs[i].popup { "tab pop-up" } else { "tab" }).unwrap_or("tab lain");
+                    let fname = Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    let size = if total > 0 { format!("{:.1} MB", total as f64 / 1_048_576.0) } else { "ukuran belum diketahui".into() };
+                    log(&format!("[unduh] mulai: {fname} ({size}, {}, dari {from})", dl_source_kind(&url)));
+                }
                 if let Some(i) = self.tab_index(tab) {
                     self.tabs[i].downloads_live += 1;
                 }
@@ -4612,6 +4731,15 @@ impl App {
         }
         let total = match res {
             Ok(t) => {
+                // Ukuran dari server harus sama dengan yang dilaporkan halaman. Beda berarti
+                // alamat itu dilayani skrip situs (service worker: Telegram/WhatsApp Web) atau
+                // butuh sesi halaman: biarkan WebView2 yang mengunduh.
+                let expected = self.downloads.iter().rev().find(|d| d.id == id).map(|d| d.total).unwrap_or(0);
+                if expected > 0 && expected as u64 != t {
+                    log(&format!("[unduh] unduhan biasa (WebView2): ukuran dari server {} B berbeda dengan halaman {} B", t, expected));
+                    win::resolve_download(id, false);
+                    return;
+                }
                 let m = self.dl_meta.entry(id).or_default();
                 m.resumable = Some(true);
                 // Mirror berbeda dari alamat asal: cari lokasi server mirror itu.
@@ -5284,6 +5412,8 @@ impl App {
                 a.sleep_idle_tabs();
             }
             a.suspend_minimized();
+            a.suspend_hidden_due();
+            a.watch_popups();
             a.check_background_media();
             a.render();
         });
@@ -8211,7 +8341,7 @@ fn background_update_check(p: EventLoopProxy<UserEvent>, s: &Settings, delay: u6
         let installed = wry::webview_version().unwrap_or_default();
         match versions::refresh_latest(&dir, Some(Duration::from_secs(20 * 3600)), win::download) {
             Ok(latest) => log(&format!("WebView2: {}", versions::status(&installed, &latest, true).1)),
-            Err(e) => log(&format!("cek WebView2 terbaru: {e}")),
+            Err(e) => log(&format!("[update] PERINGATAN: cek WebView2 terbaru belum bisa ({}): {e}", net_hint(&e))),
         }
     });
 }
@@ -8219,6 +8349,13 @@ fn background_update_check(p: EventLoopProxy<UserEvent>, s: &Settings, delay: u6
 /// Siapkan daftar filter sesuai setelan lalu susun ulang mesinnya di latar bila berubah:
 /// buang daftar yang tidak dipakai, unduh yang belum ada, dan (bila otomatis) perbarui yang
 /// lebih tua dari seminggu.
+/// Tab yang ditinggal baru ditangguhkan setelah tersembunyi selama ini.
+const SUSPEND_DELAY: Duration = Duration::from_secs(60);
+/// Pembuka pop-up dilindungi dari penangguhan/tidur selama ini setelah pop-up dibuka.
+const OPENER_GUARD: Duration = Duration::from_secs(120);
+/// Pop-up yang masih kosong selama ini dicatat di log.
+const POPUP_BLANK_WARN: Duration = Duration::from_secs(20);
+
 /// Jeda sebelum perubahan codec dari Pengaturan memuat ulang tab YouTube.
 const CODEC_DEBOUNCE: Duration = Duration::from_secs(4);
 
@@ -8252,8 +8389,17 @@ fn filter_update(proxy: EventLoopProxy<UserEvent>, s: Settings, force: bool) {
                 std::thread::sleep(Duration::from_secs(3));
             }
             let (n, failed) = blocker::download_lists(&dir, &stale, false);
-            log(&format!("[shields] daftar filter diperiksa: {n} berubah, {} sama, {} gagal (dari {})", stale.len().saturating_sub(n + failed.len()), failed.len(), stale.len()));
-            for f in &failed {
+            let same = stale.len().saturating_sub(n + failed.len());
+            if !failed.is_empty() && failed.len() == stale.len() {
+                // Semua gagal sekaligus = jaringan belum siap (mis. halaman login FortiGate kantor
+                // mencegat HTTPS), bukan daftar filter yang rusak. Dicoba lagi 15 menit kemudian.
+                log(&format!("[shields] PERINGATAN: daftar filter belum bisa diperiksa ({} daftar; jaringan belum siap atau perlu login), dicoba lagi 15 menit lagi", stale.len()));
+            } else {
+                log(&format!("[shields] daftar filter diperiksa: {n} berubah, {same} sama, {} gagal (dari {})", failed.len(), stale.len()));
+            }
+            let all_failed = !failed.is_empty() && failed.len() == stale.len();
+            // Semua gagal: cukup satu contoh alasan, bukan puluhan baris yang sama.
+            for f in failed.iter().take(if all_failed { 1 } else { usize::MAX }) {
                 log(&format!("[shields] PERINGATAN: daftar filter gagal diunduh (dicoba lagi 15 menit lagi): {f}"));
             }
             changed = n > 0;
@@ -9848,6 +9994,7 @@ fn main() {
                         app.drop_waiting_entry(k);
                     }
                     if let Some(i) = app.tab_index(id) {
+                        let shown_now = app.is_shown(i);
                         let t = &mut app.tabs[i];
                         if let Some(w) = t.woke_at.take() {
                             let ms = w.elapsed().as_millis();
@@ -9855,7 +10002,17 @@ fn main() {
                                 log(&format!("[sistem] siap: tab pertama dimuat {ms} ms setelah dibuat, {} ms sejak Ovner mulai", app.started.elapsed().as_millis()));
                             }
                             if internal_page(&t.url).is_none() && !is_newtab(&t.url) {
-                                log(&format!("[tab] dimuat: {} dalam {ms} ms{}", display_url(&t.url), if ok { String::new() } else { format!(" (gagal, kode {status})") }));
+                                // Kode 9/14 (koneksi diputus/dibatalkan): halaman dihentikan, mis. tab
+                                // ditangguhkan atau ditinggal saat memuat (Gmail). Bukan galat.
+                                let note = if ok {
+                                    String::new()
+                                } else if status == 9 || status == 14 {
+                                    format!(" (terputus/dihentikan, kode {status})")
+                                } else {
+                                    format!(" (gagal, kode {status})")
+                                };
+                                let hidden = if ms > 60_000 && !shown_now { " (waktu termasuk saat tab tersembunyi)" } else { "" };
+                                log(&format!("[tab] dimuat: {} dalam {ms} ms{note}{hidden}", display_url(&t.url)));
                             }
                         }
                         // Situs tanpa HTTPS: kembali ke alamat http:// aslinya (seperti Brave).
@@ -10025,6 +10182,18 @@ mod pdf_key_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn download_sources_and_engine_hosts() {
+        assert_eq!(dl_source_kind("blob:https://claude.ai/123"), "dibuat halaman (blob)");
+        assert_eq!(dl_source_kind("data:application/pdf;base64,AA"), "dibuat halaman (data)");
+        assert_eq!(dl_source_kind("https://files.example.com/a.pdf"), "dari server");
+        assert!(engine_unsafe_host("https://web.telegram.org/a/progressive/123"));
+        assert!(engine_unsafe_host("https://web.whatsapp.com/x"));
+        assert!(!engine_unsafe_host("https://release-assets.githubusercontent.com/x.exe"));
+        assert!(!engine_unsafe_host("https://notweb.telegram.org.evil.com/x"));
+        assert!(net_hint("Security certificate ... (0x800C0019)").contains("FortiGate"));
+    }
+
     #[test]
     fn deletes_download_leftovers_only() {
         let d = std::env::temp_dir().join(format!("ovner-del-{}", std::process::id()));
