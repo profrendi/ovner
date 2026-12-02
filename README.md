@@ -71,6 +71,14 @@ situs tidak ikut pindah ke komputer lain; bookmark, riwayat, dan pengaturan ikut
   video tidak terkena trik sidik jari yang berat. Mode GPU *Hemat* kini hanya memindahkan gambar
   halaman ke CPU; untuk video tetap disarankan *Penuh*.
 
+## Perbaikan 0.8.35 (unduhan Gemini langsung, tanpa "(1)")
+
+Dari log 0.8.34: lebih dari 40 unduhan Gemini (semua jenis berkas) dari pop-up `contribution.usercontent.google.com` selalu diam di 0 byte di WebView2, dan selalu disusul "panel unduhan bawaan WebView2 ditutup" sesaat setelah mulai. Tes: 123 lulus.
+
+- **Akar yang paling mungkin**: Gemini membuka pop-up untuk unduhan lalu langsung menutupnya (window.close). Ovner menutup WebView pop-up itu saat itu juga, padahal unduhan WebView2-nya baru mulai; di WebView2 unduhan dari WebView yang sudah ditutup berhenti di 0 byte (Chrome/Brave tetap melanjutkannya). Kini pop-up yang sedang/baru akan mengunduh hanya disembunyikan dan baru ditutup setelah unduhannya selesai (dicatat di log: "pop-up minta ditutup halaman; ditunda …").
+- **Cadangan tetap ada, kini hampir instan**: bila WebView2 tetap belum menerima data (1,2 detik untuk unduhan dari pop-up, 3 detik untuk lainnya), koneksi Ovner ikut mengunduh **bersamaan**; mana yang selesai duluan dipakai, yang lain dihentikan. Dulu menunggu 12 detik dan membatalkan WebView2 lebih dulu.
+- **Tidak ada lagi "nama (1).xlsx" dan berkas 0 byte**: hasil koneksi cadangan dipindah ke nama aslinya setelah WebView2 melepas berkas 0 byte yang sempat dibuatnya.
+
 ## Perbaikan 0.8.34 (unduhan Gemini, konfirmasi berlebihan)
 
 Dari log 0.8.33: Claude, pdf24, dan .bat/.ps1/.zip sudah lancar; Gemini hanya PDF/teks yang berhasil. Tes: 123 lulus.

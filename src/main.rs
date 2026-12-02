@@ -829,6 +829,9 @@ struct Tab {
     popup_warned: bool,
     /// Sejak kapan tab ini tersembunyi (penangguhan ditunda `SUSPEND_DELAY`).
     hidden_at: Option<Instant>,
+    /// Halaman meminta pop-up ini ditutup (window.close) saat unduhannya baru mulai: WebView-nya
+    /// tetap hidup sampai unduhan selesai, lalu ditutup.
+    close_requested: Option<Instant>,
     /// Perekam masalah halaman menyala untuk tab ini.
     recording: bool,
     rec_hooked: bool,
@@ -966,6 +969,8 @@ struct App {
     pending_confirms: Vec<(u64, u64, String, String, String, Instant)>,
     /// Unduhan WebView2 yang diambil alih koneksi Ovner karena macet (tanda batal).
     dl_rescue: HashMap<u64, Arc<std::sync::atomic::AtomicBool>>,
+    /// Hasil koneksi cadangan yang menunggu WebView2 melepas berkasnya: (berkas sementara, byte, sejak).
+    rescue_finish: HashMap<u64, (PathBuf, u64, Instant)>,
     /// Halaman mirip unduhan yang menunggu server: id → (tab, alamat, sejak).
     dl_waiting: HashMap<u64, (u64, String, Instant)>,
     /// Unduhan mesin Ovner yang dijeda sementara supaya PDF (satu koneksi) dapat seluruh
@@ -2147,6 +2152,7 @@ impl App {
             popup_at: None,
             popup_warned: false,
             hidden_at: None,
+            close_requested: None,
             recording: false,
             rec_hooked: false,
             downloads_live: 0,
@@ -3060,6 +3066,51 @@ impl App {
         }
     }
 
+    /// Halaman meminta tab pop-up ditutup (window.close, sering langsung setelah memicu unduhan:
+    /// Gemini). Menutup WebView pop-up membuat unduhan WebView2-nya berhenti di 0 byte, jadi
+    /// pop-up yang sedang/baru akan mengunduh hanya disembunyikan dan ditutup setelah unduhannya
+    /// selesai (atau `POPUP_CLOSE_GRACE` bila ternyata tidak ada unduhan).
+    fn script_close(&mut self, id: u64) {
+        let Some(i) = self.tab_index(id).filter(|&i| self.tabs[i].popup) else { return };
+        let live = self.tabs[i].downloads_live;
+        let young = self.tabs[i].popup_at.is_some_and(|t| t.elapsed() < POPUP_CLOSE_GRACE);
+        if live == 0 && !young {
+            self.close_tab(i);
+            return;
+        }
+        log(&format!("[tab] pop-up minta ditutup halaman; ditunda sampai unduhannya selesai ({live} berjalan)"));
+        let t = &mut self.tabs[i];
+        t.close_after_dl = true;
+        if t.close_requested.is_none() {
+            t.close_requested = Some(Instant::now());
+        }
+        if self.active == i {
+            let opener = self.tabs[i].opener;
+            let back = self.tab_index(opener).or_else(|| (0..self.tabs.len()).filter(|&j| j != i).max_by_key(|&j| self.tabs[j].last_active));
+            if let Some(j) = back {
+                self.activate(j);
+            }
+        }
+    }
+
+    /// Pop-up yang ditunda penutupannya: tutup setelah tidak ada unduhan lagi.
+    fn close_deferred_popups(&mut self) {
+        let due: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|t| t.close_requested.is_some_and(|c| c.elapsed() >= POPUP_CLOSE_GRACE) && t.downloads_live == 0)
+            .filter(|t| !self.downloads.iter().any(|d| d.tab == t.id && d.state == "progress"))
+            .map(|t| t.id)
+            .collect();
+        for id in due {
+            if let Some(i) = self.tab_index(id) {
+                if self.tabs.len() > 1 {
+                    self.close_tab(i);
+                }
+            }
+        }
+    }
+
     /// Tab `id` baru saja membuka pop-up (kurang dari `OPENER_GUARD`): halaman pembuka mungkin
     /// masih menyiapkan berkas atau isi untuk pop-up itu, jadi jangan dibekukan/ditidurkan.
     fn opener_busy(&self, id: u64) -> bool {
@@ -3665,11 +3716,19 @@ impl App {
                 }
                 self.trim_after_download();
                 if self.dl_forced.remove(&id) {
+                    if self.rescue_finish.contains_key(&id) {
+                        self.finish_rescue(id);
+                        return;
+                    }
                     // Sudah ditandai batal paksa (jumlah unduhan tab sudah dikurangi).
                     self.refresh_pages("downloads");
                     self.last_render_key.clear();
                     self.render();
                     return;
+                }
+                if let Some(f) = self.dl_rescue.get(&id) {
+                    // WebView2 selesai lebih dulu: hentikan koneksi cadangan.
+                    f.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 if let Some(i) = self.tab_index(tab) {
                     self.tabs[i].downloads_live = self.tabs[i].downloads_live.saturating_sub(1);
@@ -5008,8 +5067,15 @@ impl App {
                     && (d.url.starts_with("https://") || d.url.starts_with("http://"))
                     && !engine_unsafe_host(&d.url)
                     && !self.dl_rescue.contains_key(&d.id)
+                    && !self.rescue_finish.contains_key(&d.id)
                     && !self.dl_jobs.contains_key(&d.id)
-                    && self.dl_meta.get(&d.id).is_some_and(|m| !m.pdf && m.confirm.is_none() && !m.connecting && m.started.is_some_and(|t| t.elapsed() >= RESCUE_AFTER))
+                    && self.dl_meta.get(&d.id).is_some_and(|m| {
+                        // Unduhan dari pop-up (Gemini) dibantu lebih cepat: di sana WebView2 paling
+                        // sering diam.
+                        let from_popup = self.tab_index(d.tab).is_some_and(|i| self.tabs[i].popup) || self.tab_index(d.tab).is_none();
+                        let wait = if from_popup { RESCUE_AFTER_POPUP } else { RESCUE_AFTER };
+                        !m.pdf && m.confirm.is_none() && !m.connecting && m.started.is_some_and(|t| t.elapsed() >= wait)
+                    })
             })
             .map(|d| (d.id, d.tab, d.url.clone()))
             .collect();
@@ -5041,7 +5107,7 @@ impl App {
         let (ua, referer) = self
             .tab_index(tab)
             .map(|i| (self.tabs[i].webview.as_ref().map(win::user_agent).unwrap_or_default(), self.tabs[i].page.borrow().clone()))
-            .unwrap_or_default();
+            .unwrap_or_else(|| (self.tabs.iter().find_map(|t| t.webview.as_ref()).map(win::user_agent).unwrap_or_default(), String::new()));
         let mut headers = Vec::new();
         if !cookie.is_empty() {
             headers.push(("Cookie".to_string(), cookie));
@@ -5050,55 +5116,93 @@ impl App {
             headers.push(("Referer".to_string(), referer));
         }
         let req = dlengine::Request { url: url.clone(), user_agent: ua, headers, if_range: None, wait_secs: 0 };
-        log(&format!("[unduh] PERINGATAN: WebView2 tidak menerima data selama {} detik, diambil alih koneksi Ovner: {name}", RESCUE_AFTER.as_secs()));
-        // Unduhan WebView2 dibatalkan; kabar "selesai/gagal"-nya diabaikan (dl_forced).
-        self.dl_forced.insert(id);
-        win::cancel_download(id);
-        if let Some(i) = self.tab_index(tab) {
-            self.tabs[i].downloads_live = self.tabs[i].downloads_live.saturating_sub(1);
-        }
-        self.close_finished_popup(tab);
-        {
-            let d = &mut self.downloads[pos];
-            d.engine = true;
-            d.conns = 1;
-        }
-        let target = if path.is_empty() { download_dir_of(&self.settings.borrow()).join(&name) } else { PathBuf::from(&path) };
-        let target = dlengine::unique_path(&target);
+        let waited = self.dl_meta.get(&id).and_then(|m| m.started).map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
+        log(&format!("[unduh] WebView2 belum menerima data setelah {waited:.1} detik: koneksi cadangan Ovner ikut mengunduh {name}"));
+        // Ditulis ke berkas sementara di sebelah tujuan; dipindah ke nama aslinya setelah unduhan
+        // WebView2 dibatalkan (WebView2 sudah membuat berkas 0 byte bernama sama).
+        let final_path = if path.is_empty() { download_dir_of(&self.settings.borrow()).join(&name) } else { PathBuf::from(&path) };
+        let part = PathBuf::from(format!("{}.ovnerpart", final_path.display()));
         let p = self.proxy.clone();
         std::thread::spawn(move || {
             let p2 = p.clone();
-            let r = dlengine::fetch_whole(&req, &target, false, &flag, move |g| send(&p2, UserEvent::DlRescueProgress(id, g)));
+            let r = dlengine::fetch_whole(&req, &part, false, &flag, move |g| send(&p2, UserEvent::DlRescueProgress(id, g)));
             if r.is_err() {
-                let _ = std::fs::remove_file(&target);
+                let _ = std::fs::remove_file(&part);
             }
-            send(&p, UserEvent::DlRescueDone(id, r.map(|n| (n, target.display().to_string()))));
+            send(&p, UserEvent::DlRescueDone(id, r.map(|n| (n, part.display().to_string()))));
         });
+    }
+
+    /// Koneksi cadangan selesai. Berhasil dan WebView2 belum: batalkan unduhan WebView2, lalu
+    /// pindahkan berkas ke nama aslinya (setelah WebView2 melepas berkasnya, lihat
+    /// `finish_rescue`). WebView2 sudah selesai duluan: buang hasil cadangan.
+    fn rescue_done(&mut self, id: u64, r: Result<(u64, String), String>) {
+        self.dl_rescue.remove(&id);
+        let Some(pos) = self.downloads.iter().rposition(|d| d.id == id) else { return };
+        if self.downloads[pos].state != "progress" {
+            if let Ok((_, part)) = r {
+                let _ = std::fs::remove_file(part);
+            }
+            return;
+        }
+        match r {
+            Ok((n, part)) => {
+                let tab = self.downloads[pos].tab;
+                self.dl_forced.insert(id);
+                win::cancel_download(id);
+                if let Some(i) = self.tab_index(tab) {
+                    self.tabs[i].downloads_live = self.tabs[i].downloads_live.saturating_sub(1);
+                }
+                self.rescue_finish.insert(id, (PathBuf::from(part), n, Instant::now()));
+                self.close_finished_popup(tab);
+            }
+            Err(e) => {
+                if self.dl_meta.get(&id).is_some_and(|m| m.user_cancel) {
+                    let d = &mut self.downloads[pos];
+                    d.state = "failed".into();
+                    d.speed = 0;
+                    win::cancel_download(id);
+                    self.dl_forced.insert(id);
+                    self.save_downloads();
+                } else {
+                    log(&format!("[unduh] PERINGATAN: koneksi cadangan Ovner gagal ({e}), menunggu WebView2: {}", self.downloads[pos].name));
+                }
+            }
+        }
         self.refresh_pages("downloads");
         self.last_render_key.clear();
         self.render();
     }
 
-    fn rescue_done(&mut self, id: u64, r: Result<(u64, String), String>) {
-        self.dl_rescue.remove(&id);
+    /// Pindahkan hasil koneksi cadangan ke nama aslinya. Dipanggil saat WebView2 melaporkan
+    /// unduhannya dibatalkan, atau paling lambat 3 detik kemudian.
+    fn finish_rescue(&mut self, id: u64) {
+        let Some((part, n, _)) = self.rescue_finish.remove(&id) else { return };
+        let final_path = PathBuf::from(part.display().to_string().trim_end_matches(".ovnerpart"));
+        // Sisa berkas 0 byte dari WebView2 dibuang supaya nama aslinya bisa dipakai (dulu "(1)").
+        if std::fs::metadata(&final_path).is_ok_and(|m| m.len() == 0) {
+            let _ = std::fs::remove_file(&final_path);
+        }
+        let target = if final_path.exists() { dlengine::unique_path(&final_path) } else { final_path };
+        let ok = std::fs::rename(&part, &target).is_ok();
         if let Some(d) = self.downloads.iter_mut().rev().find(|d| d.id == id) {
-            match r {
-                Ok((n, path)) => {
-                    d.state = "done".into();
-                    d.received = n as i64;
-                    if d.total <= 0 {
-                        d.total = n as i64;
-                    }
-                    d.name = Path::new(&path).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| d.name.clone());
-                    d.path = path;
+            if ok {
+                d.state = "done".into();
+                d.received = n as i64;
+                if d.total <= 0 {
+                    d.total = n as i64;
                 }
-                Err(e) => {
-                    d.state = "failed".into();
-                    d.error = e;
-                }
+                d.engine = true;
+                d.conns = 1;
+                d.name = target.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| d.name.clone());
+                d.path = target.display().to_string();
+            } else {
+                d.state = "failed".into();
+                d.error = "berkas hasil tidak bisa dipindah".into();
             }
             d.speed = 0;
         }
+        self.trim_after_download();
         self.save_downloads();
         self.update_priority();
         self.refresh_pages("downloads");
@@ -5587,6 +5691,11 @@ impl App {
         }
         self.apply_pending_confirms();
         self.rescue_stalled();
+        let late: Vec<u64> = self.rescue_finish.iter().filter(|(_, v)| v.2.elapsed() >= Duration::from_secs(3)).map(|(k, _)| *k).collect();
+        for id in late {
+            self.dl_forced.remove(&id);
+            self.finish_rescue(id);
+        }
         // Peta proses per tab dijaga tetap segar (paling sering tiap 25 detik): dipakai rapikan
         // RAM per renderer dan untuk memisahkan proses toolbar di log/diagnostik.
         if self.frames_at.elapsed() >= Duration::from_secs(25) {
@@ -5691,6 +5800,7 @@ impl App {
             a.suspend_minimized();
             a.suspend_hidden_due();
             a.watch_popups();
+            a.close_deferred_popups();
             a.check_background_media();
             a.render();
         });
@@ -8626,8 +8736,12 @@ fn background_update_check(p: EventLoopProxy<UserEvent>, s: &Settings, delay: u6
 /// Siapkan daftar filter sesuai setelan lalu susun ulang mesinnya di latar bila berubah:
 /// buang daftar yang tidak dipakai, unduh yang belum ada, dan (bila otomatis) perbarui yang
 /// lebih tua dari seminggu.
-/// Unduhan WebView2 yang belum menerima satu byte pun selama ini diambil alih koneksi Ovner.
-const RESCUE_AFTER: Duration = Duration::from_secs(12);
+/// Unduhan WebView2 dari server yang belum menerima satu byte pun selama ini dibantu koneksi
+/// cadangan Ovner (berjalan bersamaan; yang selesai lebih dulu dipakai).
+const RESCUE_AFTER: Duration = Duration::from_secs(3);
+const RESCUE_AFTER_POPUP: Duration = Duration::from_millis(1200);
+/// Pop-up yang diminta ditutup halaman dibiarkan hidup paling sedikit selama ini.
+const POPUP_CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// Tab yang ditinggal baru ditangguhkan setelah tersembunyi selama ini.
 const SUSPEND_DELAY: Duration = Duration::from_secs(60);
 /// Pembuka pop-up dilindungi dari penangguhan/tidur selama ini setelah pop-up dibuka.
@@ -9707,6 +9821,7 @@ fn main() {
         dl_forced: HashSet::new(),
         pending_confirms: Vec::new(),
         dl_rescue: HashMap::new(),
+        rescue_finish: HashMap::new(),
         dl_waiting: HashMap::new(),
         dl_yield: HashSet::new(),
         dl_no_yield: HashSet::new(),
@@ -10032,8 +10147,8 @@ fn main() {
                 UserEvent::PdfRace(id, m) => app.on_pdf_race(id, m),
                 UserEvent::DlRescue(id, cookie) => app.rescue_start(id, cookie),
                 UserEvent::DlRescueProgress(id, got) => {
-                    if let Some(d) = app.downloads.iter_mut().rev().find(|d| d.id == id) {
-                        d.received = got as i64;
+                    if let Some(d) = app.downloads.iter_mut().rev().find(|d| d.id == id && d.state == "progress") {
+                        d.received = d.received.max(got as i64);
                     }
                     if app.dl_render_at.elapsed() >= Duration::from_millis(900) {
                         app.dl_render_at = Instant::now();
@@ -10216,11 +10331,7 @@ fn main() {
                     }
                     app.reload_site(&base);
                 }
-                UserEvent::ScriptClose(id) => {
-                    if let Some(i) = app.tab_index(id).filter(|&i| app.tabs[i].popup) {
-                        app.close_tab(i);
-                    }
-                }
+                UserEvent::ScriptClose(id) => app.script_close(id),
                 UserEvent::Anubis(id, js) => {
                     if let Some(i) = app.tab_index(id) {
                         if let Some(wv) = &app.tabs[i].webview {
