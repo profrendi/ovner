@@ -211,6 +211,8 @@ struct DlMeta {
     race_won: bool,
     /// Dibatalkan pengguna.
     user_cancel: bool,
+    /// Berkas program/arsip menunggu jawaban Simpan/Buang (id pemeriksaan WebView2).
+    confirm: Option<u64>,
 }
 const PAGE_CSS: &str = include_str!("ui/page.css");
 /// Halaman internal disajikan lewat protokol `ovner://`. Di Windows, wry memetakannya ke
@@ -344,6 +346,34 @@ fn net_hint(e: &str) -> &'static str {
     } else {
         "jaringan belum siap"
     }
+}
+
+/// Pemetaan proses per tab boleh dipakai? Penanda `.proses-tab` yang tertinggal berarti Ovner
+/// mati (bukan keluar normal) saat menunggu jawaban WebView2. Baru setelah 2 kali di versi yang
+/// sama fitur ini dimatikan; versi baru mencobanya lagi. (Dulu: sekali saja, selamanya, dan
+/// keluar normal untuk update pun terhitung, sehingga fitur ini mati sejak 0.8.30.)
+fn frames_mapping_allowed(dir: &Path, version: &str) -> bool {
+    let sentinel = dir.join(".proses-tab");
+    let dead = dir.join(".proses-tab-mati");
+    let (ver, mut strikes) = std::fs::read_to_string(&dead)
+        .ok()
+        .and_then(|t| t.trim().split_once(';').map(|(v, n)| (v.to_string(), n.parse::<u32>().unwrap_or(2))))
+        .unwrap_or_default();
+    if ver != version {
+        strikes = 0;
+        let _ = std::fs::remove_file(&dead);
+    }
+    if sentinel.exists() {
+        let _ = std::fs::remove_file(&sentinel);
+        strikes += 1;
+        let _ = std::fs::write(&dead, format!("{version};{strikes}"));
+        log(&format!("[tab] PERINGATAN: Ovner tertutup saat meminta data proses tab ({strikes}× di versi ini)"));
+    }
+    if strikes >= 2 {
+        log("[tab] pemetaan proses per tab dimatikan untuk versi ini (2× tertutup saat memintanya)");
+        return false;
+    }
+    true
 }
 
 fn delete_download_files(path: &str) {
@@ -914,6 +944,9 @@ struct App {
     dl_cancelled: HashSet<u64>,
     /// Unduhan WebView2 yang dibatalkan paksa (WebView2 tidak menanggapi Cancel).
     dl_forced: HashSet<u64>,
+    /// Pemeriksaan berkas program/arsip yang belum dipasangkan ke baris unduhan:
+    /// (id pemeriksaan, tab, jalur berkas, ekstensi, asal, sejak).
+    pending_confirms: Vec<(u64, u64, String, String, String, Instant)>,
     /// Halaman mirip unduhan yang menunggu server: id → (tab, alamat, sejak).
     dl_waiting: HashMap<u64, (u64, String, Instant)>,
     /// Unduhan mesin Ovner yang dijeda sementara supaya PDF (satu koneksi) dapat seluruh
@@ -1433,6 +1466,15 @@ fn build_tab_view(
             move |path| unique_sorted_path(&st.borrow(), path)
         },
     );
+    {
+        let st = tenv.settings.clone();
+        let p_sc = tenv.proxy.clone();
+        win::on_save_check(
+            &wv,
+            move |origin| settings::dl_trusted(&st.borrow().dl_trusted_sites, origin),
+            move |ev| send(&p_sc, UserEvent::Download(id, ev)),
+        );
+    }
     if !private {
         let p_icon = tenv.proxy.clone();
         win::on_favicon(&wv, move |png| send(&p_icon, UserEvent::Favicon(id, png)));
@@ -3042,6 +3084,12 @@ impl App {
             if at.elapsed() < POPUP_BLANK_WARN {
                 continue;
             }
+            // Hanya pop-up yang baru dibuat: tab pop-up lama yang dibangunkan dari tidur sempat
+            // bernilai about:blank sebentar (peringatan palsu 0.8.32).
+            if at.elapsed() >= OPENER_GUARD || t.webview.is_none() {
+                t.popup_warned = true;
+                continue;
+            }
             let url = t.webview.as_ref().and_then(|w| w.url().ok()).unwrap_or_else(|| t.url.clone());
             if is_newtab(&url) {
                 t.popup_warned = true;
@@ -3283,6 +3331,7 @@ impl App {
             "engine": d.engine, "speed": d.speed, "video": d.video, "later": d.vspec.is_some(), "error": d.error, "subRetry": d.subs_retry.is_some() && d.state == "done",
             "subExtract": d.state == "done" && d.subs_retry.is_none() && is_video_file(&d.path) && Path::new(&d.path).exists(),
             "note": self.dl_meta.get(&d.id).map(|m| m.note.clone()).unwrap_or_default(),
+            "confirm": meta.is_some_and(|m| m.confirm.is_some()),
             "conns": if meta.is_some_and(|m| m.pdf) {
                 // PDF: respons halaman + koneksi kedua Ovner yang masih berjalan.
                 let lanes = self.pdf_race.get(&d.id).map_or(0, |r| r.lanes_running());
@@ -3326,7 +3375,8 @@ impl App {
                     }
                     "failed" => {
                         metrics::count("unduhan_gagal", 1);
-                        log(&format!("[unduh] GALAT: gagal/dibatalkan: {} ({mb:.1} MB diterima, {how}){}", d.name, if d.error.is_empty() { String::new() } else { format!(": {}", d.error) }));
+                        let by_user = self.dl_meta.get(&d.id).is_some_and(|m| m.user_cancel);
+                        log(&format!("[unduh] {}: {} ({mb:.1} MB diterima, {how}){}", if by_user { "INFO: dibatalkan pengguna" } else { "GALAT: gagal/dibatalkan" }, d.name, if d.error.is_empty() { String::new() } else { format!(": {}", d.error) }));
                     }
                     _ => {}
                 }
@@ -3342,6 +3392,11 @@ impl App {
         match ev {
             win::DlEvent::Log(text) => {
                 log(&text);
+                return;
+            }
+            win::DlEvent::Confirm { check, path, ext, origin } => {
+                self.pending_confirms.push((check, tab, path, ext, origin, Instant::now()));
+                self.apply_pending_confirms();
                 return;
             }
             win::DlEvent::Crx { url, name } => {
@@ -4872,6 +4927,46 @@ impl App {
         }
     }
 
+    /// Pasangkan pemeriksaan berkas program/arsip dengan baris unduhannya (lewat jalur berkas;
+    /// bila jalurnya berbeda, setelah 3 detik dipakai unduhan WebView2 terbaru dari tab yang
+    /// sama), lalu tampilkan Simpan/Buang.
+    fn apply_pending_confirms(&mut self) {
+        if self.pending_confirms.is_empty() {
+            return;
+        }
+        let norm = |p: &str| p.replace('/', "\\").to_lowercase();
+        let mut changed = false;
+        let list = std::mem::take(&mut self.pending_confirms);
+        for (check, tab, path, ext, origin, at) in list {
+            let free = |d: &Download, meta: &HashMap<u64, DlMeta>| d.state == "progress" && !d.engine && !meta.get(&d.id).is_some_and(|m| m.confirm.is_some());
+            let mut hit = self.downloads.iter().rev().find(|d| free(d, &self.dl_meta) && norm(&d.path) == norm(&path)).map(|d| d.id);
+            if hit.is_none() && at.elapsed() >= Duration::from_secs(3) {
+                hit = self.downloads.iter().rev().find(|d| free(d, &self.dl_meta) && d.tab == tab).map(|d| d.id);
+            }
+            match hit {
+                Some(id) => {
+                    let host = host_of(&origin).unwrap_or(origin.clone());
+                    let m = self.dl_meta.entry(id).or_default();
+                    m.confirm = Some(check);
+                    m.note = format!("Berkas program/arsip ({ext}) dari {host}: Simpan atau Buang?");
+                    changed = true;
+                }
+                // Belum ada barisnya: coba lagi nanti (maks. 1 menit, lalu biarkan WebView2).
+                None if at.elapsed() < Duration::from_secs(60) => self.pending_confirms.push((check, tab, path, ext, origin, at)),
+                None => {
+                    win::resolve_save_check(check, true);
+                    log(&format!("[unduh] PERINGATAN: berkas program/arsip ({ext}) tidak ketemu di daftar unduhan, disimpan tanpa konfirmasi: {path}"));
+                }
+            }
+        }
+        if changed {
+            self.dl_bubble = true;
+            self.refresh_pages("downloads");
+            self.last_render_key.clear();
+            self.render();
+        }
+    }
+
     fn download_action(&mut self, kind: &str, id: u64) {
         let Some(pos) = self.downloads.iter().position(|d| d.id == id) else { return };
         let path = self.downloads[pos].path.clone();
@@ -4898,6 +4993,27 @@ impl App {
             "dl-show" if Path::new(&path).exists() => win::open_path(&path, true),
             "video-sub-retry" => self.retry_video_subs(id),
             "video-sub-extract" if Path::new(&path).exists() => self.extract_video_subs(PathBuf::from(&path), id),
+            "dl-keep" | "dl-discard" => {
+                let keep = kind == "dl-keep";
+                if let Some(check) = self.dl_meta.get_mut(&id).and_then(|m| m.confirm.take()) {
+                    win::resolve_save_check(check, keep);
+                    let name = self.downloads[pos].name.clone();
+                    log(&format!("[unduh] berkas program/arsip {}: {name}", if keep { "disimpan atas izin pengguna" } else { "dibuang pengguna" }));
+                    if let Some(m) = self.dl_meta.get_mut(&id) {
+                        m.note.clear();
+                        if !keep {
+                            m.user_cancel = true;
+                        }
+                    }
+                }
+                self.refresh_pages("downloads");
+                self.last_render_key.clear();
+                self.render();
+            }
+            "dl-cancel" if self.dl_meta.get(&id).is_some_and(|m| m.confirm.is_some()) => {
+                // Masih menunggu Simpan/Buang: batal = buang.
+                self.download_action("dl-discard", id);
+            }
             "dl-cancel" => match (self.dl_jobs.get(&id), self.video_jobs.get(&id)) {
                 (Some((job, _)), _) => job.cancel(),
                 (_, Some(v)) => v.cancel(),
@@ -4939,6 +5055,7 @@ impl App {
                 }
                 _ => {
                     let stream = win::is_pdf_stream(id);
+                    self.dl_meta.entry(id).or_default().user_cancel = true;
                     win::cancel_download(id);
                     // Unduhan WebView2 yang macet (mis. 0 KB) kadang tidak menanggapi Cancel:
                     // tetap tandai batal di Ovner, supaya tidak "calculating…" selamanya dan bisa
@@ -5322,6 +5439,12 @@ impl App {
             self.last_render_key.clear();
             self.render();
         }
+        self.apply_pending_confirms();
+        // Peta proses per tab dijaga tetap segar (paling sering tiap 25 detik): dipakai rapikan
+        // RAM per renderer dan untuk memisahkan proses toolbar di log/diagnostik.
+        if self.frames_at.elapsed() >= Duration::from_secs(25) {
+            self.request_renderer_frames(true);
+        }
         self.promote_waiting();
         self.start_due_races();
         self.decide_races();
@@ -5394,7 +5517,14 @@ impl App {
             }
             let t = usage::total(&self.stats);
             // Jenis proses beserta RAM-nya (mis. "ovner 40MB"), supaya terlihat siapa yang membengkak.
-            let kinds: Vec<String> = self.stats.iter().map(|p| format!("{} {}MB", p.kind, p.working / 1_048_576)).collect();
+            let kinds: Vec<String> = self
+                .stats
+                .iter()
+                .map(|p| {
+                    let k = if p.kind == "renderer" && self.ui_pids.contains(&p.pid) { "toolbar" } else { p.kind.as_str() };
+                    format!("{k} {}MB", p.working / 1_048_576)
+                })
+                .collect();
             log(&format!(
                 "[ram] INFO: catatan RAM: {} MB, CPU {:.1}%, {} proses [{}], {} tab ({} hidup)",
                 t.working / 1_048_576,
@@ -6854,7 +6984,7 @@ impl App {
                     }
                 }
             }
-            "dl-open" | "dl-show" | "dl-remove" | "dl-delete" | "dl-cancel" | "dl-pause" | "dl-resume" | "video-sub-retry" | "video-sub-extract" => self.download_action(kind, msg["id"].as_u64().unwrap_or(0)),
+            "dl-open" | "dl-show" | "dl-remove" | "dl-delete" | "dl-cancel" | "dl-keep" | "dl-discard" | "dl-pause" | "dl-resume" | "video-sub-retry" | "video-sub-extract" => self.download_action(kind, msg["id"].as_u64().unwrap_or(0)),
             "dl-clear" => {
                 if msg["files"].as_bool() == Some(true) {
                     for d in self.downloads.iter().filter(|d| d.state != "progress" && d.state != "paused") {
@@ -7224,7 +7354,7 @@ impl App {
                     self.clip_toolbar(&rects);
                 }
             }
-            "dl-open" | "dl-show" | "dl-cancel" | "dl-remove" | "dl-delete" | "dl-pause" | "dl-resume" | "video-sub-retry" | "video-sub-extract" => self.download_action(&cmd, id),
+            "dl-open" | "dl-show" | "dl-cancel" | "dl-keep" | "dl-discard" | "dl-remove" | "dl-delete" | "dl-pause" | "dl-resume" | "video-sub-retry" | "video-sub-extract" => self.download_action(&cmd, id),
             "dl-toggle" => {
                 self.dl_bubble = !self.dl_bubble;
                 self.last_render_key.clear();
@@ -9355,15 +9485,7 @@ fn main() {
     // Pemetaan proses per tab: bila Ovner pernah mati saat menunggu hasilnya (penanda
     // tertinggal), fitur ini dimatikan supaya Ovner tidak tertutup lagi.
     shields::SYSTEM_DARK.store(win::system_dark(), std::sync::atomic::Ordering::Relaxed);
-    let frames_sentinel = data_dir().join(".proses-tab");
-    let frames_ok = if frames_sentinel.exists() {
-        let _ = std::fs::remove_file(&frames_sentinel);
-        log("pemetaan proses per tab dimatikan: Ovner pernah tertutup saat memintanya");
-        let _ = std::fs::write(data_dir().join(".proses-tab-mati"), b"1");
-        false
-    } else {
-        !data_dir().join(".proses-tab-mati").exists()
-    };
+    let frames_ok = frames_mapping_allowed(&data_dir(), env!("CARGO_PKG_VERSION"));
     {
         let p = proxy.clone();
         usage::start_monitor(move |stats| send(&p, UserEvent::Usage(stats)));
@@ -9434,6 +9556,7 @@ fn main() {
         apply_update: false,
         dl_cancelled: HashSet::new(),
         dl_forced: HashSet::new(),
+        pending_confirms: Vec::new(),
         dl_waiting: HashMap::new(),
         dl_yield: HashSet::new(),
         dl_no_yield: HashSet::new(),
@@ -10143,6 +10266,9 @@ fn main() {
             }
             app.others.clear();
             log(&format!("[sistem] Ovner keluar (berjalan {} menit)", app.started.elapsed().as_secs() / 60));
+            // Keluar normal (termasuk update): penanda permintaan proses yang belum dijawab
+            // bukan tanda crash, jangan sampai mematikan pemetaan proses saat mulai berikutnya.
+            let _ = std::fs::remove_file(data_dir().join(".proses-tab"));
             logging::flush();
             *control_flow = ControlFlow::Exit;
         }
@@ -10182,6 +10308,25 @@ mod pdf_key_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn process_mapping_recovers_after_update() {
+        let d = std::env::temp_dir().join(format!("ovner-frames-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // Penanda lama dari 0.8.30 ("1"): versi baru mencoba lagi.
+        std::fs::write(d.join(".proses-tab-mati"), "1").unwrap();
+        assert!(frames_mapping_allowed(&d, "0.8.33"));
+        // Satu kali tertutup: masih boleh. Dua kali di versi yang sama: dimatikan.
+        std::fs::write(d.join(".proses-tab"), "1").unwrap();
+        assert!(frames_mapping_allowed(&d, "0.8.33"));
+        std::fs::write(d.join(".proses-tab"), "1").unwrap();
+        assert!(!frames_mapping_allowed(&d, "0.8.33"));
+        assert!(!frames_mapping_allowed(&d, "0.8.33"));
+        // Versi berikutnya mencoba lagi.
+        assert!(frames_mapping_allowed(&d, "0.8.34"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn download_sources_and_engine_hosts() {
         assert_eq!(dl_source_kind("blob:https://claude.ai/123"), "dibuat halaman (blob)");

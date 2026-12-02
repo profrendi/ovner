@@ -305,6 +305,7 @@ pub fn proofs(lines: &[String], counts: &std::collections::BTreeMap<String, u64>
     by_log(&["background_media", "background_media_minutes"], &["dijeda"], "video/musik di latar dijeda");
     by_log(&["pdf_download", "pdf_download_mb", "pdf_unknown", "pdf_show_sites", "pdf_download_sites"], &["[pdf]"], "aturan PDF dipakai");
     by_log(&["dl_engine", "dl_connections", "dl_min_mb"], &["mesin unduh Ovner"], "mesin unduh multi-koneksi");
+    by_log(&["dl_trusted_sites"], &["berkas program/arsip"], "konfirmasi berkas program/arsip");
     by_log(&["video_subs_page"], &["subtitle lewat halaman YouTube berhasil"], "subtitle lewat halaman YouTube");
     by_log(&["video_button"], &["telusuri video"], "unduh video");
     by_log(&["video_sniff"], &["media terdeteksi"], "video tertangkap di halaman");

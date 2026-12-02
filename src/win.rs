@@ -43,6 +43,9 @@ pub enum DlEvent {
     /// PDF yang sedang dibaca dari respons boleh diunduh juga lewat koneksi Ovner sendiri
     /// (WinHTTP, seperti download manager): mana yang selesai lebih dulu dipakai.
     Race { id: u64, url: String, cookie: String, referer: String, user_agent: String, total: i64 },
+    /// Berkas berjenis program/arsip dari situs yang tidak tepercaya menunggu keputusan
+    /// pengguna (Simpan/Buang) lewat `resolve_save_check(check, keep)`.
+    Confirm { check: u64, path: String, ext: String, origin: String },
 }
 
 /// Jenis kegagalan proses WebView2.
@@ -710,7 +713,11 @@ mod imp {
                         // Alasan dari WebView2 (disk penuh, diblokir Defender/SmartScreen, putus, ...).
                         let mut why = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
                         let _ = op.InterruptReason(&mut why);
-                        crate::log(&format!("[unduh] alasan WebView2 unduhan gagal: {} (kode {}), berkas {path}", interrupt_reason_name(why.0), why.0));
+                        if why.0 == 26 {
+                            crate::log(&format!("[unduh] INFO: unduhan dibatalkan (kode 26, pengguna/halaman), berkas {path}"));
+                        } else {
+                            crate::log(&format!("[unduh] alasan WebView2 unduhan gagal: {} (kode {}), berkas {path}", interrupt_reason_name(why.0), why.0));
+                        }
                     }
                     cb2(DlEvent::Done { id, ok: st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, path, received: r });
                 }
@@ -817,6 +824,67 @@ mod imp {
         unsafe {
             let _ = w4.add_DownloadStarting(&handler, &mut token);
         }
+    }
+
+    thread_local! {
+        static SAVE_CHECKS: std::cell::RefCell<std::collections::HashMap<u64, (webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2SaveFileSecurityCheckStartingEventArgs, webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Deferral)>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+
+    /// Pemeriksaan jenis berkas berbahaya (.exe, .bat, .ps1, .zip, …). Tanpa ini WebView2
+    /// menahan berkas itu sampai tombol "Simpan" di panel unduhan bawaannya diklik, padahal panel
+    /// itu diganti kotak unduhan Ovner: unduhan macet di 0% lalu dibatalkan. Situs tepercaya
+    /// (`trusted(origin)`) langsung lolos; selain itu pengguna ditanya lewat DlEvent::Confirm.
+    pub fn on_save_check(webview: &wry::WebView, trusted: impl Fn(&str) -> bool + 'static, cb: impl Fn(DlEvent) + 'static) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::*;
+        use webview2_com::{take_pwstr, SaveFileSecurityCheckStartingEventHandler};
+        use wry::WebViewExtWindows;
+        let Ok(w26) = webview.webview().cast::<ICoreWebView2_26>() else {
+            crate::log("[unduh] PERINGATAN: WebView2 terlalu lama untuk pemeriksaan berkas program/arsip (butuh 1.0.2849+)");
+            return;
+        };
+        let handler = SaveFileSecurityCheckStartingEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else { return Ok(()) };
+            unsafe {
+                let mut p = windows::core::PWSTR::null();
+                let origin = if args.DocumentOriginUri(&mut p).is_ok() { take_pwstr(p) } else { String::new() };
+                let mut p = windows::core::PWSTR::null();
+                let ext = if args.FileExtension(&mut p).is_ok() { take_pwstr(p) } else { String::new() };
+                let mut p = windows::core::PWSTR::null();
+                let path = if args.FilePath(&mut p).is_ok() { take_pwstr(p) } else { String::new() };
+                if trusted(&origin) {
+                    let _ = args.SetSuppressDefaultPolicy(true);
+                    crate::log(&format!("[unduh] berkas program/arsip ({ext}) dari situs tepercaya {origin}: langsung disimpan"));
+                    return Ok(());
+                }
+                let Ok(deferral) = args.GetDeferral() else {
+                    return Ok(());
+                };
+                let check = next_download_id();
+                SAVE_CHECKS.with(|m| m.borrow_mut().insert(check, (args.clone(), deferral)));
+                crate::log(&format!("[unduh] berkas program/arsip ({ext}) dari {origin}: menunggu Simpan/Buang di kotak unduhan"));
+                cb(DlEvent::Confirm { check, path, ext, origin });
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        unsafe {
+            let _ = w26.add_SaveFileSecurityCheckStarting(&handler, &mut token);
+        }
+    }
+
+    /// Jawaban pengguna untuk berkas program/arsip: `keep` = simpan, selain itu buang.
+    pub fn resolve_save_check(check: u64, keep: bool) -> bool {
+        let Some((args, deferral)) = SAVE_CHECKS.with(|m| m.borrow_mut().remove(&check)) else { return false };
+        unsafe {
+            if keep {
+                let _ = args.SetSuppressDefaultPolicy(true);
+            } else {
+                let _ = args.SetCancelSave(true);
+            }
+            let _ = deferral.Complete();
+        }
+        true
     }
 
     /// Jawaban untuk unduhan yang ditahan: `take_over` = mesin unduh Ovner yang mengerjakan
@@ -2914,6 +2982,10 @@ mod imp {
     ) {
     }
     pub fn resolve_download(_id: u64, _take_over: bool) {}
+    pub fn on_save_check(_webview: &wry::WebView, _trusted: impl Fn(&str) -> bool + 'static, _cb: impl Fn(DlEvent) + 'static) {}
+    pub fn resolve_save_check(_check: u64, _keep: bool) -> bool {
+        false
+    }
     pub fn caption_text(_owner: isize, _parts: &[(String, bool)], _dark: bool, _scale: f64) {}
     pub fn pdf_downloads(_webview: &wry::WebView, _decide: impl Fn(&str, Option<u64>, &str) -> Option<(String, Option<u64>)> + 'static, _cb: impl Fn(DlEvent) + 'static, ready: impl FnOnce() + 'static) {
         ready();
