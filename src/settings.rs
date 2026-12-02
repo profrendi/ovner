@@ -233,6 +233,9 @@ pub struct Settings {
     pub pdf_show_sites: Vec<String>,
     /// Situs yang PDF-nya selalu diunduh, berapa pun ukurannya.
     pub pdf_download_sites: Vec<String>,
+    /// Situs tepercaya: berkas program/arsip (.exe, .bat, .ps1, .zip, …) dari situs ini disimpan
+    /// tanpa konfirmasi. Situs lain menampilkan "Simpan / Buang" di kotak unduhan.
+    pub dl_trusted_sites: Vec<String>,
 
     // ---------- saat mulai ----------
     pub restore_tabs: bool,
@@ -414,6 +417,7 @@ impl Default for Settings {
             pdf_unknown: "measure".into(),
             pdf_show_sites: vec!["inforcloudsuite.com".into()],
             pdf_download_sites: Vec::new(),
+            dl_trusted_sites: DEFAULT_DL_TRUSTED.iter().map(|h| h.to_string()).collect(),
             sleep_never_sites: Vec::new(),
             sleep_skip_forms: true,
             user_css: String::new(),
@@ -624,6 +628,27 @@ impl Settings {
 }
 
 /// `host` (atau domain induknya) ada di daftar.
+/// Situs tepercaya bawaan untuk berkas program/arsip: situs AI (lampiran yang dibuat AI dan
+/// berkas Gemini di usercontent.google.com), Telegram/WhatsApp Web, pdf24, GitHub.
+pub const DEFAULT_DL_TRUSTED: [&str; 10] = [
+    "chatgpt.com",
+    "claude.ai",
+    "gemini.google.com",
+    "github.com",
+    "githubusercontent.com",
+    "oaiusercontent.com",
+    "pdf24.org",
+    "usercontent.google.com",
+    "web.telegram.org",
+    "web.whatsapp.com",
+];
+
+/// Berkas berjenis program/arsip dari `origin` boleh disimpan tanpa konfirmasi?
+pub fn dl_trusted(list: &[String], origin: &str) -> bool {
+    let host = url::Url::parse(origin).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| origin.to_string());
+    host_in(list, &host)
+}
+
 pub fn host_in(list: &[String], host: &str) -> bool {
     let host = norm_host(host);
     !host.is_empty() && list.iter().any(|e| host == *e || host.ends_with(&format!(".{e}")))
@@ -891,6 +916,7 @@ impl Settings {
             &mut self.video_button_never,
             &mut self.pdf_show_sites,
             &mut self.pdf_download_sites,
+            &mut self.dl_trusted_sites,
         ] {
             *list = list.iter().map(|h| norm_host(h)).filter(|h| !h.is_empty()).collect();
             list.sort();
@@ -1167,6 +1193,15 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trusted_download_sites() {
+        let s = Settings::default();
+        assert!(dl_trusted(&s.dl_trusted_sites, "https://claude.ai"));
+        assert!(dl_trusted(&s.dl_trusted_sites, "https://contribution.usercontent.google.com/download"));
+        assert!(!dl_trusted(&s.dl_trusted_sites, "https://evil-claude.ai.example.com"));
+        assert!(!dl_trusted(&s.dl_trusted_sites, ""));
+    }
+
     #[test]
     fn pdf_rules() {
         use super::PdfAction::*;

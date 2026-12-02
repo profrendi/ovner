@@ -109,7 +109,11 @@
       if (d.subExtract && !gone) {
         const b = document.createElement("button"); b.textContent = "SRT"; b.title = w.subExtract; b.onclick = () => post({ t: "video-sub-extract", id: d.id }); acts.append(b);
       }
-      if (live) btn("x", w.cancel, () => post({ t: "dl-cancel", id: d.id }));
+      if (d.confirm) {
+        // Berkas program/arsip dari situs yang tidak tepercaya: tunggu jawaban pengguna.
+        const k = document.createElement("button"); k.textContent = w === W.en ? "Keep" : "Simpan"; k.onclick = () => post({ t: "dl-keep", id: d.id }); acts.append(k);
+        const x = document.createElement("button"); x.textContent = w === W.en ? "Discard" : "Buang"; x.onclick = () => post({ t: "dl-discard", id: d.id }); acts.append(x);
+      } else if (live) btn("x", w.cancel, () => post({ t: "dl-cancel", id: d.id }));
       else btn("x", w.remove, () => ask(w.delT, d.name, d.state === "done" && d.exists, (files) => post({ t: files ? "dl-delete" : "dl-remove", id: d.id })));
       list.append(el);
     }

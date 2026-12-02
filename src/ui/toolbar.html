@@ -1267,7 +1267,13 @@
           pz.onclick = () => send({ cmd: "video-sub-extract", id: d.id });
         } else pz.remove();
         const act = it.querySelector(".db:not(.pz)");
-        if (live) { act.textContent = "✕"; act.title = W.dlCancel; act.onclick = () => send({ cmd: "dl-cancel", id: d.id }); }
+        if (d.confirm && live) {
+          // Berkas program/arsip dari situs yang tidak tepercaya: Simpan / Buang.
+          const keep = document.createElement("button"); keep.className = "db txt"; keep.textContent = state.lang === "en" ? "Keep" : "Simpan";
+          keep.onclick = () => send({ cmd: "dl-keep", id: d.id });
+          if (it.querySelector(".pz")) it.querySelector(".pz").replaceWith(keep); else act.before(keep);
+          act.textContent = "✕"; act.title = state.lang === "en" ? "Discard" : "Buang"; act.onclick = () => send({ cmd: "dl-discard", id: d.id });
+        } else if (live) { act.textContent = "✕"; act.title = W.dlCancel; act.onclick = () => send({ cmd: "dl-cancel", id: d.id }); }
         else if (d.exists) { act.textContent = "📂"; act.title = W.dlShow; act.onclick = () => send({ cmd: "dl-show", id: d.id }); it.querySelector("b").onclick = () => send({ cmd: "dl-open", id: d.id }); }
         else act.remove();
         box.append(it);

@@ -71,6 +71,16 @@ situs tidak ikut pindah ke komputer lain; bookmark, riwayat, dan pengaturan ikut
   video tidak terkena trik sidik jari yang berat. Mode GPU *Hemat* kini hanya memindahkan gambar
   halaman ke CPU; untuk video tetap disarankan *Penuh*.
 
+## Perbaikan 0.8.33 (berkas program/arsip, pemetaan proses per tab)
+
+Dari log 0.8.32: lampiran Claude (.bat, .ps1), installer pdf24 (.exe), dan arsip Gemini (.zip) mulai diunduh lalu macet di 0%. Tes: 121 lulus.
+
+- **Berkas program/arsip macet di 0%**: WebView2 menahan jenis berkas "berbahaya" (.exe, .bat, .ps1, .zip, dll.) sampai tombol "Simpan" di panel unduhan bawaannya diklik, padahal panel itu diganti kotak unduhan Ovner. Kini (opsi C):
+  - situs di **"Situs tepercaya untuk berkas program/arsip"** (bawaan: claude.ai, gemini.google.com, usercontent.google.com, chatgpt.com, oaiusercontent.com, web.telegram.org, web.whatsapp.com, pdf24.org, github.com, githubusercontent.com) langsung disimpan;
+  - situs lain menampilkan **Simpan / Buang** di kotak unduhan dan halaman Unduhan.
+- **Pemetaan proses per tab mati sejak 0.8.30**: Ovner keluar normal untuk update tepat saat meminta data proses, penandanya tertinggal, dan fitur ini dimatikan selamanya karena dikira crash. Kini penanda dihapus saat keluar normal, fitur baru dimatikan setelah 2× benar-benar tertutup di versi yang sama, dan versi baru selalu mencoba lagi. Dengan pemetaan ini, RAM renderer tiap tab ikut dirapikan, dan proses toolbar Ovner tercatat terpisah ("toolbar") di catatan RAM untuk menilai perlu tidaknya toolbar native.
+- **Log lebih jujur**: unduhan yang kamu batalkan sendiri dicatat INFO, bukan GALAT; peringatan "pop-up masih kosong" hanya untuk pop-up yang baru dibuat (bukan tab pop-up lama yang dibangunkan dari tidur).
+
 ## Perbaikan 0.8.32 (unduhan dari situs AI, pdf24, WA/Telegram Web)
 
 Dari log dan diagnostik PC kantor (30 Nov–2 Des). Tes: 119 lulus.
