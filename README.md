@@ -71,6 +71,25 @@ situs tidak ikut pindah ke komputer lain; bookmark, riwayat, dan pengaturan ikut
   video tidak terkena trik sidik jari yang berat. Mode GPU *Hemat* kini hanya memindahkan gambar
   halaman ke CPU; untuk video tetap disarankan *Penuh*.
 
+## Perbaikan 0.8.36 (situs AI lebih hemat, YouTube: SponsorBlock, RYD, DeArrow, audio asli, pemutar ringan mpv)
+
+Semua fitur baru ada di **Pengaturan → Situs AI dan YouTube** dan masing-masing bisa dimatikan; perubahan berlaku untuk halaman yang dibuka/dimuat ulang sesudahnya. Tes: 127 lulus (Rust) + uji perilaku skrip halaman di jsdom.
+
+**Situs AI** (bawaan: ChatGPT, Claude, Gemini, Grok, Copilot, Perplexity, DeepSeek; daftarnya bisa diubah):
+- **Blokir telemetri** (nyala): pemantau pihak ketiga (Sentry, Datadog RUM, Segment, Amplitude, Mixpanel, Hotjar, FullStory, Clarity, Google Analytics, Intercom) dan pencatatan peristiwa Statsig (`/v1/rgstr`, termasuk lewat ab.chatgpt.com) tidak dimuat. Pengambilan *feature gate* dan API situsnya sendiri tidak disentuh.
+- **Pesan lama tidak digambar** (nyala): di ChatGPT, Claude, dan Gemini, semua pesan kecuali 4 terakhir diberi CSS `content-visibility:auto`: selama di luar layar tidak di-layout/dicat ulang. Ctrl+F tetap menemukannya, posisi gulir tidak melompat.
+- **Kurangi animasi** (nyala): tab situs AI dibuat melaporkan `prefers-reduced-motion: reduce` (animasi mengetik/transisi berkurang); dikembalikan saat tab pindah ke situs lain.
+- **Muat ulang tab AI yang membengkak** (mati, batas 450 MB): tab AI di belakang yang ≥ 10 menit tidak dilihat dan prosesnya di atas batas dimuat ulang (tetap hidup, kembali kecil) — tidak bila ada teks yang sedang diketik atau jawaban sedang ditulis, paling sering sekali per 30 menit per tab.
+- **Anatomi RAM tab** (nyala, log diagnostik): tiap catatan RAM, untuk ≤ 2 tab terbesar per jendela dicatat heap JavaScript, jumlah elemen, dokumen, frame, dan listener ("[ram] anatomi tab …"), supaya jelas apa yang membuat tab besar.
+
+**YouTube**:
+- **SponsorBlock** (nyala; kategori bawaan: sponsor, promosi diri, ajakan subscribe/like): segmen dilewati otomatis sekali, dengan kabar kecil dan tombol **Batal**. Tidak saat iklan YouTube tampil. Ovner meminta lewat awalan hash ID video (server tidak tahu video mana yang ditonton).
+- **Return YouTube Dislike** (nyala): perkiraan jumlah dislike di samping tombol dislike.
+- **DeArrow** (mati): judul umpan klik diganti judul dari komunitas DeArrow; judul asli tetap ada di tooltip.
+- **Audio asli** (nyala): bila video punya beberapa trek audio (sulih suara otomatis), trek asli dipilih — hanya bila tepat satu trek yang jelas "asli"; bila ragu tidak diubah.
+- **Tombol "Putar di pemutar ringan"** (nyala) di kontrol pemutar: video dijeda dan dilanjutkan di **mpv** dari detik yang sama, lewat yt-dlp + Deno milik Ovner. Format mengikuti dekoder GPU komputer ini (tanpa dekoder GPU: H.264 ≤ 720p ≤ 30fps, paling ringan untuk CPU). Klik pertama mengunduh mpv 0.41.0 resmi (±39 MB, SHA-256 diperiksa) ke folder `tools\mpv`.
+- Data SponsorBlock/RYD/DeArrow diambil Ovner (bukan halaman) dan disimpan sementara 30 menit; gagal jaringan dicatat paling banyak sekali per 10 menit.
+
 ## Perbaikan 0.8.35 (unduhan Gemini langsung, tanpa "(1)")
 
 Dari log 0.8.34: lebih dari 40 unduhan Gemini (semua jenis berkas) dari pop-up `contribution.usercontent.google.com` selalu diam di 0 byte di WebView2, dan selalu disusul "panel unduhan bawaan WebView2 ditutup" sesaat setelah mulai. Tes: 123 lulus.

@@ -154,6 +154,9 @@ fn used_by(key: &str) -> &'static str {
         k if k.starts_with("pdf_") => "PDF — log [pdf], uji aturan PDF",
         k if k.starts_with("dl_") || k == "download_dir" || k == "parallel_downloading" => "unduhan — log [unduh]",
         k if k.starts_with("video_") => "video — log [video]/[subtitle]",
+        "yt_sponsorblock" | "yt_sb_categories" | "yt_ryd" | "yt_dearrow" | "yt_original_audio" | "yt_light_player" => "YouTube — log [youtube], tombol/teks di halaman YouTube",
+        k if k.starts_with("ai_") => "situs AI — log [ai], dipakai saat tab dimuat",
+        "tab_anatomy" => "diagnostik — log [ram] anatomi",
         k if k.starts_with("yt_") => "codec YouTube — log [codec] (codec yang benar-benar diputar)",
         "list_remove_on_open" | "restore_tabs" => "daftar/sesi tab — log [sesi]",
         "check_updates" | "update_channel" => "update — log [update]",
@@ -306,6 +309,11 @@ pub fn proofs(lines: &[String], counts: &std::collections::BTreeMap<String, u64>
     by_log(&["pdf_download", "pdf_download_mb", "pdf_unknown", "pdf_show_sites", "pdf_download_sites"], &["[pdf]"], "aturan PDF dipakai");
     by_log(&["dl_engine", "dl_connections", "dl_min_mb"], &["mesin unduh Ovner"], "mesin unduh multi-koneksi");
     by_log(&["dl_trusted_sites"], &["berkas program/arsip"], "konfirmasi berkas program/arsip");
+    by_log(&["yt_sponsorblock", "yt_sb_categories"], &["[youtube] SponsorBlock"], "segmen SponsorBlock");
+    by_log(&["yt_light_player"], &["[youtube] pemutar ringan"], "pemutar ringan mpv");
+    by_log(&["ai_reduce_motion", "ai_lazy_render", "ai_sites"], &["[ai] halaman AI"], "halaman situs AI");
+    by_log(&["ai_reload_bloated", "ai_reload_mb"], &["[ai] tab AI membengkak"], "tab AI dimuat ulang");
+    by_log(&["tab_anatomy"], &["[ram] anatomi"], "anatomi RAM tab");
     by_log(&["video_subs_page"], &["subtitle lewat halaman YouTube berhasil"], "subtitle lewat halaman YouTube");
     by_log(&["video_button"], &["telusuri video"], "unduh video");
     by_log(&["video_sniff"], &["media terdeteksi"], "video tertangkap di halaman");
@@ -556,7 +564,7 @@ mod tests {
     fn catalog_covers_every_setting() {
         let rows = catalog();
         let sections: std::collections::HashSet<&str> = rows.iter().map(|r| r.section.as_str()).collect();
-        assert_eq!(sections.len(), 11, "{sections:?}");
+        assert_eq!(sections.len(), 12, "{sections:?}");
         let keys: std::collections::HashSet<&str> = rows.iter().map(|r| r.key.as_str()).collect();
         let fields = serde_json::to_value(Settings::default()).unwrap();
         let mut missing = Vec::new();

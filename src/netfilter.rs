@@ -118,7 +118,7 @@ pub fn attach(wv: &wry::WebView, ctx: FilterCtx) -> windows::core::Result<()> {
                 }
                 let page = ctx.page.borrow().clone();
                 let page_host = url::Url::parse(&page).ok().and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase())).unwrap_or_default();
-                let (block_ads, aggressive, gpc, block_telemetry, exception, cname_on, local_block, referrer) = {
+                let (block_ads, aggressive, gpc, block_telemetry, exception, cname_on, local_block, referrer, ai_telemetry) = {
                     let s = ctx.settings.borrow();
                     (
                         s.block_ads,
@@ -129,6 +129,8 @@ pub fn attach(wv: &wry::WebView, ctx: FilterCtx) -> windows::core::Result<()> {
                         s.cname_uncloak,
                         s.block_local_network,
                         s.referrer_policy.clone(),
+                        // Situs AI (ChatGPT, Claude, Gemini, ...): pemantau/telemetri pihak ketiga.
+                        s.ai_block_telemetry && !page_host.is_empty() && crate::settings::host_in(&s.ai_sites, &page_host),
                     )
                 };
                 let host = url::Url::parse(&uri).ok().and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase())).unwrap_or_default();
@@ -161,6 +163,10 @@ pub fn attach(wv: &wry::WebView, ctx: FilterCtx) -> windows::core::Result<()> {
                 // Situs publik yang mencoba menghubungi jaringan lokal/komputer ini.
                 let mut block = local_block && is_local_target(&host) && !page_host.is_empty() && !is_local_target(&page_host);
                 block |= block_telemetry && host_matches(&host, TELEMETRY_HOSTS);
+                if !block && ai_telemetry {
+                    let path = url::Url::parse(&uri).map(|u| format!("{}{}", u.path(), u.query().map(|q| format!("?{q}")).unwrap_or_default())).unwrap_or_default();
+                    block = crate::sites::ai_telemetry_block(&host, &path);
+                }
                 let mut redirect = None;
                 let mut rewritten = None;
                 if !block && block_ads && !exception {

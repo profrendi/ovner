@@ -33,6 +33,7 @@ mod shields;
 mod store;
 mod update;
 mod versions;
+mod sites;
 mod win;
 mod memtrim;
 mod defaults;
@@ -829,6 +830,10 @@ struct Tab {
     popup_warned: bool,
     /// Sejak kapan tab ini tersembunyi (penangguhan ditunda `SUSPEND_DELAY`).
     hidden_at: Option<Instant>,
+    /// Situs AI: "prefers-reduced-motion" sedang diemulasikan di tab ini (dikembalikan saat tab
+    /// pindah ke situs lain), dan kapan tab ini terakhir dimuat ulang karena membengkak.
+    ai_motion: bool,
+    ai_reload_at: Option<Instant>,
     /// Halaman meminta pop-up ini ditutup (window.close) saat unduhannya baru mulai: WebView-nya
     /// tetap hidup sampai unduhan selesai, lalu ditutup.
     close_requested: Option<Instant>,
@@ -2152,6 +2157,8 @@ impl App {
             popup_at: None,
             popup_warned: false,
             hidden_at: None,
+            ai_motion: false,
+            ai_reload_at: None,
             close_requested: None,
             recording: false,
             rec_hooked: false,
@@ -2915,7 +2922,11 @@ impl App {
     /// `check_bloat` saat peta itu tiba.
     fn bloat_tick(&mut self) {
         // Di tray/diminimalkan tab di belakang sudah dibekukan atau tidur: tidak perlu diukur.
-        if !self.settings.borrow().bloat_guard || self.bloat_at.elapsed() < Duration::from_secs(60) || self.all_background() {
+        let on = {
+            let s = self.settings.borrow();
+            s.bloat_guard || s.ai_reload_bloated
+        };
+        if !on || self.bloat_at.elapsed() < Duration::from_secs(60) || self.all_background() {
             return;
         }
         self.bloat_at = Instant::now();
@@ -2927,7 +2938,14 @@ impl App {
     }
 
     fn check_bloat(&mut self) {
-        let limit = self.settings.borrow().bloat_mb as u64 * 1_048_576;
+        let (guard, limit) = {
+            let s = self.settings.borrow();
+            (s.bloat_guard, s.bloat_mb as u64 * 1_048_576)
+        };
+        self.reload_bloated_ai();
+        if !guard {
+            return;
+        }
         let mut note: Option<(u64, u64)> = None;
         self.each_window(|a| {
             let mut changed = false;
@@ -2969,6 +2987,55 @@ impl App {
             self.last_render_key.clear();
             self.render();
         }
+    }
+
+    /// Situs AI: tab di belakang yang membengkak (riwayat percakapan panjang menumpuk di memori
+    /// JavaScript) dimuat ulang supaya kembali kecil, tetap hidup (tidak ditidurkan). Hanya bila
+    /// tab sudah ≥ 10 menit tidak dilihat, prosesnya tidak dipakai tab lain, tidak sedang
+    /// mengetik/menjawab, dan paling sering sekali per 30 menit per tab.
+    fn reload_bloated_ai(&mut self) {
+        let (on, limit, sites, guard_limit) = {
+            let s = self.settings.borrow();
+            // Tab di atas batas penjaga tab membengkak ditidurkan penjaga itu, bukan dimuat ulang.
+            (s.ai_reload_bloated, s.ai_reload_mb as u64 * 1_048_576, s.ai_sites.clone(), if s.bloat_guard { s.bloat_mb as u64 * 1_048_576 } else { u64::MAX })
+        };
+        if !on {
+            return;
+        }
+        // Halaman sendiri yang memutuskan: bila ada teks yang sedang diketik atau jawaban yang
+        // sedang ditulis (tombol berhenti), tidak dimuat ulang.
+        const JS: &str = r#"(function(){try{
+if(document.querySelector('[data-testid="stop-button"],button[aria-label*="stop" i],button[aria-label*="hentikan" i]'))return "sibuk";
+var e=document.querySelectorAll('textarea,[contenteditable="true"]');
+for(var i=0;i<e.length;i++){var v=e[i].tagName==='TEXTAREA'?e[i].value:e[i].textContent;if(v&&v.trim())return "mengetik";}
+setTimeout(function(){location.reload();},0);return "dimuat";
+}catch(x){return "galat";}})()"#;
+        self.each_window(|a| {
+            for j in 0..a.tabs.len() {
+                let t = &a.tabs[j];
+                if t.webview.is_none() || t.suspended || t.loading || t.form_dirty || t.proc_pid == 0 || t.proc_shared > 1 || t.proc_ram < limit || t.proc_ram >= guard_limit {
+                    continue;
+                }
+                if a.is_shown(j) || t.last_active.elapsed() < Duration::from_secs(600) || t.ai_reload_at.is_some_and(|x| x.elapsed() < Duration::from_secs(1800)) {
+                    continue;
+                }
+                let Some(host) = host_of(&t.url).filter(|h| settings::host_in(&sites, h)) else { continue };
+                if a.sleep_guard(j).is_some() {
+                    continue;
+                }
+                let mb = t.proc_ram / 1_048_576;
+                a.tabs[j].ai_reload_at = Some(Instant::now());
+                if let Some(wv) = &a.tabs[j].webview {
+                    let _ = wv.evaluate_script_with_callback(JS, move |r| {
+                        if r.contains("dimuat") {
+                            log(&format!("[ai] tab AI membengkak {mb} MB di {host}, dimuat ulang"));
+                        } else {
+                            log(&format!("[ai] tab AI membengkak {mb} MB di {host}, tidak dimuat ulang ({})", r.trim_matches('"')));
+                        }
+                    });
+                }
+            }
+        });
     }
 
     /// Alasan tab `j` tidak boleh ditidurkan (None = boleh). Dipakai tidur otomatis, menu
@@ -5790,6 +5857,9 @@ impl App {
                 self.all_tabs().count(),
                 self.all_tabs().filter(|t| t.webview.is_some()).count()
             ));
+            if self.settings.borrow().tab_anatomy {
+                self.log_anatomy();
+            }
         }
         self.store.flush();
         // Pekerjaan per jendela.
@@ -5808,6 +5878,38 @@ impl App {
             self.eco_at = Instant::now();
             self.update_renderer_eco();
         }
+    }
+
+    /// Anatomi RAM tab (diagnostik): untuk ≤ 2 tab terbesar per jendela (≥ 150 MB), isi
+    /// prosesnya menurut Chromium (heap JavaScript, jumlah elemen DOM, dokumen, frame, listener),
+    /// supaya terlihat apa yang membuat tab itu besar.
+    fn log_anatomy(&mut self) {
+        self.each_window(|a| {
+            let mut big: Vec<usize> = (0..a.tabs.len()).filter(|&j| {
+                let t = &a.tabs[j];
+                t.webview.is_some() && !t.suspended && t.proc_ram >= 150 * 1_048_576
+            }).collect();
+            big.sort_by_key(|&j| std::cmp::Reverse(a.tabs[j].proc_ram));
+            for &j in big.iter().take(2) {
+                let t = &a.tabs[j];
+                let Some(wv) = &t.webview else { continue };
+                let site = host_of(&t.url).unwrap_or_else(|| "?".into());
+                let site = if t.proc_shared > 1 { format!("{site} (proses dipakai {} tab)", t.proc_shared) } else { site };
+                let mb = t.proc_ram / 1_048_576;
+                // Domain Performance yang sudah dinyalakan pengukur tab (perf_on) dibiarkan menyala.
+                if !t.perf_on {
+                    win::cdp(wv, "Performance.enable", "{}");
+                }
+                win::cdp_result(wv, "Performance.getMetrics", "{}", move |r| {
+                    if let Some(line) = r.as_deref().and_then(|r| sites::anatomy_line(&site, mb, r)) {
+                        log(&line);
+                    }
+                });
+                if !t.perf_on {
+                    win::cdp(wv, "Performance.disable", "{}");
+                }
+            }
+        });
     }
 
     /// Jarak tick: 1 detik saat dipakai; 5 detik saat semua jendela tersembunyi dan tidak ada
@@ -6948,6 +7050,155 @@ impl App {
 
     // ---- pesan dari halaman --------------------------------------------------
 
+    /// Halaman situs AI dimuat (pesan "ai-page" dari ui/sites.js): kurangi animasi bila diminta.
+    fn on_ai_page(&mut self, i: usize, url: &str) {
+        let Some(h) = host_of(url) else { return };
+        let (listed, motion, telemetry, lazy) = {
+            let s = self.settings.borrow();
+            (settings::host_in(&s.ai_sites, &h), s.ai_reduce_motion, s.ai_block_telemetry, s.ai_lazy_render)
+        };
+        if !listed {
+            return;
+        }
+        let t = &mut self.tabs[i];
+        let Some(wv) = &t.webview else { return };
+        if motion {
+            win::cdp(wv, "Emulation.setEmulatedMedia", r#"{"features":[{"name":"prefers-reduced-motion","value":"reduce"}]}"#);
+            t.ai_motion = true;
+        } else if t.ai_motion {
+            win::cdp(wv, "Emulation.setEmulatedMedia", r#"{"features":[]}"#);
+            t.ai_motion = false;
+        }
+        let yn = |b: bool| if b { "ya" } else { "tidak" };
+        log(&format!("[ai] halaman AI {h}: telemetri diblokir {}, pesan lama tidak digambar {}, animasi dikurangi {}", yn(telemetry), yn(lazy), yn(motion)));
+    }
+
+    /// Permintaan data YouTube dari ui/sites.js (SponsorBlock, RYD, DeArrow). Selalu dijawab
+    /// (null bila fitur mati/gagal) supaya halaman tidak menunggu.
+    fn on_yt_api(&mut self, id: u64, url: &str, msg: &Value) {
+        if !video::is_youtube(url) {
+            return;
+        }
+        let k = msg["k"].as_str().unwrap_or("");
+        if k == "log" {
+            let m: String = msg["m"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(120).collect();
+            if !m.is_empty() {
+                log(&format!("[youtube] {m}"));
+            }
+            return;
+        }
+        let q = msg["q"].as_u64().unwrap_or(0);
+        if q == 0 || q > 1 << 40 {
+            return;
+        }
+        let vid = msg["v"].as_str().filter(|v| sites::valid_video_id(v)).map(str::to_string);
+        type Job = Box<dyn FnOnce() -> Value + Send>;
+        let job: Option<Job> = {
+            let s = self.settings.borrow();
+            match (k, vid) {
+                ("sb", Some(v)) if s.yt_sponsorblock => {
+                    let cats = s.yt_sb_categories.clone();
+                    Some(Box::new(move || match sites::fetch_sponsorblock(&v, &cats) {
+                        Ok(segs) => {
+                            if !segs.is_empty() {
+                                log(&format!("[youtube] SponsorBlock: {} segmen akan dilewati", segs.len()));
+                            }
+                            Value::Array(segs)
+                        }
+                        Err(e) => {
+                            sites::note_error("SponsorBlock", &e);
+                            Value::Null
+                        }
+                    }))
+                }
+                ("ryd", Some(v)) if s.yt_ryd => Some(Box::new(move || match sites::fetch_ryd(&v) {
+                    Ok(n) => n.map(Value::from).unwrap_or(Value::Null),
+                    Err(e) => {
+                        sites::note_error("Return YouTube Dislike", &e);
+                        Value::Null
+                    }
+                })),
+                ("da", _) if s.yt_dearrow => {
+                    let ids: Vec<String> = msg["ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).filter(|x| sites::valid_video_id(x)).take(30).map(str::to_string).collect()).unwrap_or_default();
+                    Some(Box::new(move || Value::Object(sites::fetch_dearrow(&ids))))
+                }
+                _ => None,
+            }
+        };
+        let p = self.proxy.clone();
+        std::thread::spawn(move || {
+            let data = job.map(|f| f()).unwrap_or(Value::Null);
+            send(&p, UserEvent::Anubis(id, format!("window.__ovnerYtReply&&window.__ovnerYtReply({q},{data})")));
+        });
+    }
+
+    /// Tombol "Putar di pemutar ringan" di YouTube: buka video di mpv (yt-dlp + Deno + mpv
+    /// diunduh sekali bila belum ada), kabar kemajuannya tampil di atas video.
+    fn on_yt_mpv(&mut self, id: u64, url: &str, msg: &Value) {
+        if !video::is_youtube(url) || !self.settings.borrow().yt_light_player {
+            return;
+        }
+        let Some(v) = msg["v"].as_str().filter(|v| sites::valid_video_id(v)).map(str::to_string) else { return };
+        let at = msg["at"].as_u64().unwrap_or(0).min(48 * 3600);
+        let codec_hw = self.settings.borrow().codec_hw.clone();
+        let en = self.lang == i18n::Lang::En;
+        let p = self.proxy.clone();
+        let toast = move |m: &str| send(&p, UserEvent::Anubis(id, format!("window.__ovnerYtReply&&window.__ovnerYtReply(0,{})", json!({ "toast": m }))));
+        if sites::MPV_STARTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            toast(if en { "The light player is still starting…" } else { "Pemutar ringan masih disiapkan…" });
+            return;
+        }
+        std::thread::spawn(move || {
+            let last = std::cell::Cell::new(Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or_else(Instant::now));
+            let note = |m: &str| {
+                // Kemajuan unduhan dilaporkan sangat sering: cukup 2x per detik ke halaman.
+                if last.get().elapsed() >= Duration::from_millis(500) {
+                    last.set(Instant::now());
+                    toast(&format!("{}{m}", if en { "Preparing: " } else { "Menyiapkan: " }));
+                }
+            };
+            let t0 = Instant::now();
+            let r = video::launch_mpv(data_dir(), &v, at, &codec_hw, &note);
+            sites::MPV_STARTING.store(false, std::sync::atomic::Ordering::SeqCst);
+            let mut child = match r {
+                Ok(c) => c,
+                Err(e) => {
+                    log(&format!("[youtube] pemutar ringan gagal: {e}"));
+                    toast(&format!("{}{e}", if en { "Light player failed: " } else { "Pemutar ringan gagal: " }));
+                    return;
+                }
+            };
+            log(&format!("[youtube] pemutar ringan dibuka (mpv, mulai detik {at}, format {})", sites::mpv_format(&codec_hw)));
+            toast(if en { "Opened in the light player (mpv)" } else { "Dibuka di pemutar ringan (mpv)" });
+            // Galat mpv/yt-dlp (mis. video dibatasi usia) dibaca dari stderr untuk log.
+            let mut tail: Vec<String> = Vec::new();
+            if let Some(err) = child.stderr.take() {
+                use std::io::BufRead;
+                for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                    let line: String = line.trim().chars().take(200).collect();
+                    if !line.is_empty() {
+                        tail.push(line);
+                        if tail.len() > 4 {
+                            tail.remove(0);
+                        }
+                    }
+                }
+            }
+            let secs = t0.elapsed().as_secs();
+            match child.wait() {
+                Ok(st) if st.success() => log(&format!("[youtube] pemutar ringan ditutup setelah {secs} detik")),
+                Ok(st) => {
+                    let why = if tail.is_empty() { String::new() } else { format!(": {}", logging::redact_secrets(&tail.join(" | "))) };
+                    log(&format!("[youtube] pemutar ringan berhenti dengan galat (kode {:?}, {secs} detik){why}", st.code()));
+                    if secs < 30 {
+                        toast(if en { "The light player stopped with an error (see the log)" } else { "Pemutar ringan berhenti karena galat (lihat log)" });
+                    }
+                }
+                Err(e) => log(&format!("[youtube] pemutar ringan: {e}")),
+            }
+        });
+    }
+
     fn on_content(&mut self, id: u64, body: &str) -> bool {
         let Some(i) = self.tab_index(id) else { return false };
         let Ok(msg) = serde_json::from_str::<Value>(body) else { return false };
@@ -6958,7 +7209,7 @@ impl App {
             log(&format!("pesan tab {id}: {kind} ({} byte) url={current_url}", body.len()));
         }
         // Perintah halaman internal hanya diterima dari halaman internal.
-        if internal.is_none() && !matches!(kind, "key" | "url" | "page" | "cos" | "pick" | "pw-query" | "pw-capture" | "pw-fill" | "anubis" | "paste" | "dirty" | "clean" | "video-dl" | "video-never" | "video-settings" | "codec-hw" | "page-lang" | "tr-req" | "tr-progress" | "tr-lang" | "tr-device" | "read-text" | "tr-sel" | "tr-copy") {
+        if internal.is_none() && !matches!(kind, "key" | "url" | "page" | "cos" | "pick" | "pw-query" | "pw-capture" | "pw-fill" | "anubis" | "paste" | "dirty" | "clean" | "video-dl" | "video-never" | "video-settings" | "codec-hw" | "page-lang" | "tr-req" | "tr-progress" | "tr-lang" | "tr-device" | "read-text" | "tr-sel" | "tr-copy" | "ai-page" | "yt-api" | "yt-mpv") {
             return false;
         }
         match kind {
@@ -7097,6 +7348,9 @@ impl App {
                 });
             }
             "dirty" | "clean" => self.tabs[i].form_dirty = kind == "dirty",
+            "ai-page" => self.on_ai_page(i, &current_url),
+            "yt-api" => self.on_yt_api(id, &current_url, &msg),
+            "yt-mpv" => self.on_yt_mpv(id, &current_url, &msg),
             "paste" => {
                 // Paksa tempel (Alt+Shift+V): masukkan teks clipboard tanpa event paste,
                 // sehingga situs yang melarang tempel tidak bisa menolaknya.
@@ -10099,6 +10353,13 @@ fn main() {
                         t.loading = started;
                         if started {
                             t.form_dirty = false;
+                            // Pindah dari situs AI ke situs lain: kembalikan "prefers-reduced-motion".
+                            if t.ai_motion && !host_of(&url).is_some_and(|h| settings::host_in(&app.settings.borrow().ai_sites, &h)) {
+                                t.ai_motion = false;
+                                if let Some(wv) = &t.webview {
+                                    win::cdp(wv, "Emulation.setEmulatedMedia", r#"{"features":[]}"#);
+                                }
+                            }
                         }
                         // Rekam masalah: hidupkan lagi DevTools di halaman baru (lihat win::record_enable).
                         if t.recording {
