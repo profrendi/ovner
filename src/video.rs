@@ -722,6 +722,16 @@ pub struct Spec {
     pub headers: Vec<String>,
 }
 
+/// Berkas sementara yang dihapus saat keluar cakupan, termasuk bila spawn gagal di tengah jalan
+/// (dulu berkas berisi Cookie/Authorization tertinggal di %TEMP%).
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Berkas konfigurasi sementara yt-dlp berisi --add-header (cookie tidak terlihat di daftar
 /// proses maupun di log). Dihapus setelah yt-dlp selesai.
 pub fn header_config(headers: &[String]) -> Option<PathBuf> {
@@ -1194,17 +1204,14 @@ pub fn probe(data: &Path, page_url: &str) -> Result<serde_json::Value, String> {
 pub fn probe_with(data: &Path, page_url: &str, headers: &[String]) -> Result<serde_json::Value, String> {
     let mut cmd = Command::new(ytdlp(data));
     cmd.args(["-J", "--no-playlist", "--no-warnings", "--no-colors"]).args(tool_args(data));
-    let conf = header_config(headers);
+    let conf = header_config(headers).map(TempFile);
     if let Some(c) = &conf {
-        cmd.arg("--config-locations").arg(c);
+        cmd.arg("--config-locations").arg(&c.0);
     }
     cmd.arg(page_url).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     hide_window(&mut cmd);
-    let out = cmd.output().map_err(|e| format!("yt-dlp tidak bisa dijalankan: {e}"));
-    if let Some(c) = &conf {
-        let _ = std::fs::remove_file(c);
-    }
-    let out = out?;
+    let out = cmd.output().map_err(|e| format!("yt-dlp tidak bisa dijalankan: {e}"))?;
+    drop(conf);
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let line = err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("halaman ini tidak berisi video yang dikenali").trim();
@@ -1231,9 +1238,10 @@ pub fn start(data: &Path, spec: &Spec, cb: impl Fn(Event) + Send + Sync + 'stati
         .arg("-o")
         .arg(Path::new(&spec.dir).join(format!("{}.%(ext)s", strip_ext(&spec.name).replace('%', "%%"))));
     cmd.args(tool_args(data));
-    let conf = header_config(&spec.headers);
+    // Bila spawn di bawah gagal (`?`), `conf` dilepas dan berkas cookie ikut terhapus.
+    let conf = header_config(&spec.headers).map(TempFile);
     if let Some(c) = &conf {
-        cmd.arg("--config-locations").arg(c);
+        cmd.arg("--config-locations").arg(&c.0);
     }
     let target = if spec.source.is_empty() { &spec.page } else { &spec.source };
     cmd.arg(target).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
@@ -1309,9 +1317,8 @@ pub fn start(data: &Path, spec: &Spec, cb: impl Fn(Event) + Send + Sync + 'stati
             }
         }
         let _ = std::fs::remove_file(&result_file);
-        if let Some(c) = &conf {
-            let _ = std::fs::remove_file(c);
-        }
+        // `conf` dipindah ke thread ini: bertahan selama yt-dlp berjalan, dihapus setelahnya.
+        drop(conf);
         // Video tersimpan: subtitle diambil terpisah. Gagal subtitle tidak membuang videonya.
         let mut sub_err = String::new();
         let video_ok = ok && st.fatal.is_none() && st.file.as_deref().is_some_and(|p| Path::new(p).exists());

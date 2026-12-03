@@ -283,14 +283,36 @@ mod imp {
         cache.retain(|pid, _| candidates.contains(pid));
         let mut out = vec![(me, "ovner".to_string())];
         for pid in candidates {
-            let kind = cache.entry(pid).or_insert_with(|| unsafe {
-                let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return None };
-                let k = command_line(h).and_then(|c| classify(&c, &user_data));
-                let _ = CloseHandle(h);
-                k
-            });
+            let kind = if let Some(cached) = cache.get(&pid) {
+                cached.clone()
+            } else {
+                let cmd = unsafe {
+                    match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                        Ok(h) => {
+                            let c = command_line(h);
+                            let _ = CloseHandle(h);
+                            c
+                        }
+                        Err(_) => None,
+                    }
+                };
+                match cmd {
+                    Some(c) => {
+                        let k = classify(&c, &user_data);
+                        // None (proses WebView2 aplikasi lain) baru boleh diingat bila user_data
+                        // sudah diketahui; sebelum itu semua proses tampak "bukan milik Ovner".
+                        if k.is_some() || !user_data.is_empty() {
+                            cache.insert(pid, k.clone());
+                        }
+                        k
+                    }
+                    // Gagal sementara (mis. proses renderer baru mulai): jangan diingat permanen,
+                    // dulu proses Ovner itu hilang dari pemantau RAM/CPU dan mode hemat selamanya.
+                    None => None,
+                }
+            };
             if let Some(k) = kind {
-                out.push((pid, k.clone()));
+                out.push((pid, k));
             }
         }
         out

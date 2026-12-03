@@ -163,6 +163,9 @@ mod imp {
 
         /// Pesan utuh berikutnya; None = koneksi ditutup.
         pub fn recv(&mut self) -> Result<Option<WsMsg>, String> {
+            // Batas satu pesan: server/proxy yang mengirim potongan tanpa henti dulu bisa
+            // menghabiskan RAM (dengan panic = "abort", kehabisan memori = browser mati).
+            const MAX_WS_MSG: usize = 16 * 1024 * 1024;
             let mut msg = Vec::new();
             let mut buf = vec![0u8; 64 * 1024];
             loop {
@@ -172,11 +175,17 @@ mod imp {
                 if r != 0 {
                     return Err(format!("terima WebSocket gagal ({r})"));
                 }
-                msg.extend_from_slice(&buf[..n as usize]);
+                if kind == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE {
+                    return Ok(None);
+                }
+                let take = (n as usize).min(buf.len());
+                if msg.len().saturating_add(take) > MAX_WS_MSG {
+                    return Err("pesan WebSocket lebih dari 16 MB".into());
+                }
+                msg.extend_from_slice(&buf[..take]);
                 match kind {
                     WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE => return Ok(Some(WsMsg::Text(String::from_utf8_lossy(&msg).to_string()))),
                     WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE => return Ok(Some(WsMsg::Binary(msg))),
-                    WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE => return Ok(None),
                     _ => {} // potongan: lanjut membaca
                 }
             }
