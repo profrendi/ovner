@@ -9298,7 +9298,7 @@ impl App {
             Toolbar(no, _) | CloseWindow(no) => return Some(*no),
             Menu(_) => return Some(self.menu_win.get()),
             TrayClick | Remote(_) => return Some(self.focused_win),
-            Content(id, _) | UrlChanged(id, ..) | Title(id, _) | PageLoad(id, ..) | NewTab(id, _) | Navigate(id, _) | ScriptNav(id, ..) | ProcFailed(id, ..)
+            Content(id, _, _) | UrlChanged(id, ..) | Title(id, _) | PageLoad(id, ..) | NewTab(id, _) | Navigate(id, _) | ScriptNav(id, ..) | ProcFailed(id, ..)
             | TabMetrics(id, _) | Anubis(id, _) | Problem(id, ..) | ScriptClose(id) | NavDone(id, ..) | Upgraded(id, _) | Favicon(id, _)
             | Download(id, _) | Media(id, _) | TabFocus(id) | Ctx(id, ..) | Source(id, ..) | Shot(id, ..) | Translated(id, ..) => *id,
             DlProbe(_, tab, ..) => *tab,

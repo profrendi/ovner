@@ -439,7 +439,7 @@ impl App {
                     let n = self.sessions[k].tabs.len();
                     let Some(page) = self.tabs.iter().find(|t| internal_page(&t.url) == Some("sessions")).map(|t| t.id) else { return Out::Fail("halaman daftar tidak terbuka".into()) };
                     self.ci.as_mut().unwrap().note = n.to_string();
-                    self.on_content(page, &json!({"t": "session-item", "idx": k, "item": 0}).to_string());
+                    self.on_content(page, None, &json!({"t": "session-item", "idx": k, "item": 0}).to_string());
                     return Out::Wait;
                 }
                 if sub < 10 {
