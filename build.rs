@@ -43,7 +43,7 @@ fn main() {
             .set("ProductName", "Ovner")
             .set("FileDescription", "Ovner")
             .set("CompanyName", "profrendi")
-            .set("LegalCopyright", "MIT");
+            .set("LegalCopyright", "Copyright (c) profrendi. MPL-2.0");
         // Segment Heap (Windows 10 2004+, dipakai juga oleh Edge/Chromium): heap Windows lebih
         // cepat mengembalikan memori yang sudah dilepas ke sistem, jadi ovner.exe tidak menahan
         // sisa pekerjaan besar (mis. menyusun mesin filter iklan).

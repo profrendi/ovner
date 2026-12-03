@@ -3,7 +3,7 @@ name = "ovner"
 version = "0.8.36"
 edition = "2021"
 description = "Browser ringan untuk Windows: mesin WebView2 + pemblokir iklan Brave (adblock-rust), tanpa hak admin"
-license = "MIT"
+license = "MPL-2.0"
 
 [dependencies]
 tao = "0.37"
