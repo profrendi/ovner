@@ -4,8 +4,9 @@
 //! Chrome Web Store, ikon ekstensi di toolbar, popup, maupun panel samping. Bagian yang hilang
 //! itu dibuat di sini:
 //! - Pasang dari Chrome Web Store: berkas .crx diunduh dari server pembaruan Google (sama seperti
-//!   Chrome), kepala CRX3 dibaca, isinya (zip) diekstrak dengan tar.exe bawaan Windows, lalu kunci
-//!   publik ekstensi ditulis ke manifest supaya ID-nya sama persis dengan di Web Store.
+//!   Chrome), kepala CRX3 dibaca dan tanda tangan RSA kunci ekstensinya diperiksa, daftar isi zip
+//!   diperiksa (ukuran, jumlah, nama berkas), isinya diekstrak dengan tar.exe bawaan Windows, lalu
+//!   kunci publik ekstensi ditulis ke manifest supaya ID-nya sama persis dengan di Web Store.
 //! - Info manifest (nama, versi, ikon, popup/panel samping) untuk tombol ekstensi di toolbar;
 //!   popup/panel samping dibuka Ovner di panel kanan jendela.
 
@@ -60,7 +61,7 @@ pub fn crx_id(url: &str, name: &str) -> Option<String> {
 /// Alamat unduhan .crx dari server pembaruan Google.
 pub fn crx_url(id: &str, chromium: &str) -> String {
     let ver = if chromium.is_empty() { "140.0.0.0" } else { chromium };
-    format!("https://clients2.google.com/service/update2/crx?response=redirect&prodversion={ver}&acceptformat=crx2,crx3&x=id%3D{id}%26installsource%3Dondemand%26uc")
+    format!("https://clients2.google.com/service/update2/crx?response=redirect&prodversion={ver}&acceptformat=crx3&x=id%3D{id}%26installsource%3Dondemand%26uc")
 }
 
 /// Halaman sebuah ekstensi.
@@ -110,64 +111,152 @@ fn u32le(b: &[u8], at: usize) -> Option<usize> {
     Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize)
 }
 
-/// Pecah CRX (versi 2 atau 3): kunci publik ekstensi dan isi zip. `want` = ID yang diharapkan;
-/// kunci yang dipakai harus menghasilkan ID itu (berkas lain/rusak ditolak).
+/// Awalan pesan yang ditandatangani di CRX3 (lihat crx3.proto Chromium).
+const CRX3_SIGNED: &[u8] = b"CRX3 SignedData\x00";
+
+/// Pecah CRX3 dan periksa tanda tangannya: kunci publik ekstensi dan isi zip. `want` = ID yang
+/// diharapkan. Seperti Chrome: kunci yang menghasilkan ID itu harus ada, `crx_id` di bagian
+/// bertanda tangan harus cocok dengannya, dan tanda tangan RSA SHA-256 kunci itu atas isi
+/// berkas harus sah. Berkas yang isinya diubah (tanpa kunci privat pengembang) ditolak.
+/// CRX2 (format lama tanpa crx_id bertanda tangan, sudah ditolak Chrome sejak 2019) ditolak.
 pub fn parse_crx<'a>(b: &'a [u8], want: Option<&str>) -> Result<(Vec<u8>, &'a [u8]), String> {
     if b.get(..4) != Some(b"Cr24") {
         return Err("bukan berkas ekstensi Chrome (.crx)".into());
     }
     let bad = || "berkas .crx rusak".to_string();
-    let (keys, zip): (Vec<Vec<u8>>, &[u8]) = match u32le(b, 4).ok_or_else(bad)? {
-        2 => {
-            let (kl, sl) = (u32le(b, 8).ok_or_else(bad)?, u32le(b, 12).ok_or_else(bad)?);
-            let key = b.get(16..16 + kl).ok_or_else(bad)?.to_vec();
-            (vec![key], b.get(16 + kl + sl..).ok_or_else(bad)?)
-        }
-        3 => {
-            let hl = u32le(b, 8).ok_or_else(bad)?;
-            let header = b.get(12..12 + hl).ok_or_else(bad)?;
-            let mut keys = Vec::new();
-            let mut signed_id: Option<Vec<u8>> = None;
-            for (f, v) in proto_fields(header).ok_or_else(bad)? {
-                match f {
-                    2 | 3 => {
-                        if let Some((_, k)) = proto_fields(v).ok_or_else(bad)?.into_iter().find(|(n, _)| *n == 1) {
-                            keys.push(k.to_vec());
-                        }
-                    }
-                    10000 => signed_id = proto_fields(v).and_then(|x| x.into_iter().find(|(n, _)| *n == 1).map(|(_, id)| id.to_vec())),
-                    _ => {}
+    match u32le(b, 4).ok_or_else(bad)? {
+        3 => {}
+        2 => return Err("format .crx lama (CRX2) tidak didukung lagi".into()),
+        v => return Err(format!("versi .crx {v} tidak dikenal")),
+    }
+    let hl = u32le(b, 8).ok_or_else(bad)?;
+    let header = b.get(12..12usize.checked_add(hl).ok_or_else(bad)?).ok_or_else(bad)?;
+    let zip = &b[12 + hl..];
+    // Bukti RSA (kunci, tanda tangan). Kunci pengembang ekstensi (asal ID) selalu RSA; bukti
+    // lain (kunci penerbit Web Store, bukti ECDSA) tidak menentukan ID dan tidak diperlukan.
+    let mut proofs: Vec<(&[u8], &[u8])> = Vec::new();
+    let mut signed_data: Option<&[u8]> = None;
+    for (f, v) in proto_fields(header).ok_or_else(bad)? {
+        match f {
+            2 => {
+                let p = proto_fields(v).ok_or_else(bad)?;
+                let get = |n: u64| p.iter().find(|(f, _)| *f == n).map(|(_, x)| *x);
+                if let (Some(k), Some(s)) = (get(1), get(2)) {
+                    proofs.push((k, s));
                 }
             }
-            // Kunci milik ekstensi = kunci yang hash-nya sama dengan crx_id di bagian bertanda tangan.
-            if let Some(sid) = signed_id {
-                keys.sort_by_key(|k| Sha256::digest(k)[..16] != sid[..]);
-            }
-            (keys, b.get(12 + hl..).ok_or_else(bad)?)
+            10000 => signed_data = Some(v),
+            _ => {}
         }
-        v => return Err(format!("versi .crx {v} tidak dikenal")),
-    };
-    let key = match want {
-        Some(w) => keys.into_iter().find(|k| id_from_key(k) == w).ok_or_else(|| format!("berkas .crx bukan milik ekstensi {w}"))?,
-        None => keys.into_iter().next().ok_or_else(bad)?,
-    };
+    }
+    let signed_data = signed_data.ok_or("berkas .crx tanpa bagian bertanda tangan")?;
+    let signed_id = proto_fields(signed_data).and_then(|x| x.into_iter().find(|(n, _)| *n == 1).map(|(_, id)| id)).ok_or_else(bad)?;
+    // Kunci milik ekstensi = kunci yang hash-nya sama dengan crx_id di bagian bertanda tangan.
+    let (key, sig) = proofs.into_iter().find(|(k, _)| Sha256::digest(k)[..16] == *signed_id).ok_or("berkas .crx tidak ditandatangani kunci ekstensinya")?;
+    if let Some(w) = want {
+        if id_from_key(key) != w {
+            return Err(format!("berkas .crx bukan milik ekstensi {w}"));
+        }
+    }
+    let len = (signed_data.len() as u32).to_le_bytes();
+    if !crate::rsasig::verify_pkcs1_sha256(key, &[CRX3_SIGNED, &len, signed_data, zip], sig) {
+        return Err("tanda tangan berkas .crx tidak sah (isinya diubah atau rusak)".into());
+    }
     if zip.get(..4) != Some(b"PK\x03\x04") {
         return Err(bad());
     }
-    Ok((key, zip))
+    Ok((key.to_vec(), zip))
+}
+
+/// Batas isi ekstensi setelah diekstrak: ekstensi Web Store terbesar pun jauh di bawahnya.
+const MAX_UNZIPPED: u64 = 512 * 1024 * 1024;
+const MAX_ENTRIES: usize = 20_000;
+
+/// Periksa daftar isi zip (central directory) sebelum diekstrak: jumlah berkas, ukuran total
+/// setelah diekstrak, dan nama berkas (tanpa `..`, jalur absolut, atau huruf drive). Ukuran
+/// yang tertulis bisa dipalsukan, jadi ekstraksi juga diawasi (lihat `unzip`).
+pub fn check_zip(zip: &[u8]) -> Result<(), String> {
+    let bad = || "isi .crx bukan zip yang sah".to_string();
+    let u16le = |at: usize| -> Option<usize> { Some(u16::from_le_bytes(zip.get(at..at + 2)?.try_into().ok()?) as usize) };
+    // Akhir central directory: tanda PK\5\6 dalam 64 KB terakhir (setelahnya hanya komentar).
+    let from = zip.len().saturating_sub(22 + 65535);
+    let eocd = (from..zip.len().saturating_sub(21)).rev().find(|&i| zip[i..i + 4] == *b"PK\x05\x06").ok_or_else(bad)?;
+    let entries = u16le(eocd + 10).ok_or_else(bad)?;
+    let cd_off = u32le(zip, eocd + 16).ok_or_else(bad)?;
+    if entries == 0xffff || cd_off == 0xffff_ffff {
+        return Err("isi ekstensi terlalu besar (zip64)".into());
+    }
+    if entries > MAX_ENTRIES {
+        return Err(format!("isi ekstensi terlalu banyak berkas ({entries})"));
+    }
+    let (mut at, mut total) = (cd_off, 0u64);
+    for _ in 0..entries {
+        if zip.get(at..at + 4) != Some(b"PK\x01\x02") {
+            return Err(bad());
+        }
+        let size = u32le(zip, at + 24).ok_or_else(bad)? as u64;
+        let (nl, xl, cl) = (u16le(at + 28).ok_or_else(bad)?, u16le(at + 30).ok_or_else(bad)?, u16le(at + 32).ok_or_else(bad)?);
+        let name = String::from_utf8_lossy(zip.get(at + 46..at + 46 + nl).ok_or_else(bad)?).replace('\\', "/");
+        if name.starts_with('/') || name.contains(':') || name.split('/').any(|s| s == "..") {
+            return Err(format!("nama berkas tidak aman di dalam .crx: {name}"));
+        }
+        total += size;
+        if total > MAX_UNZIPPED {
+            return Err("isi ekstensi terlalu besar setelah diekstrak".into());
+        }
+        at += 46 + nl + xl + cl;
+    }
+    Ok(())
+}
+
+/// Ukuran total berkas di dalam folder (rekursif).
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    rd.flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
+            Ok(_) => e.metadata().map(|m| m.len()).unwrap_or(0),
+            Err(_) => 0,
+        })
+        .sum()
 }
 
 // ---- Memasang ----
 
 fn unzip(zip: &Path, dest: &Path) -> Result<(), String> {
+    use std::io::Read as _;
     // tar.exe bawaan Windows 10 (1803+) bisa mengekstrak zip; tidak perlu pustaka tambahan.
     let tar = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("tar.exe")).filter(|p| p.exists()).unwrap_or_else(|| PathBuf::from("tar"));
     let mut cmd = std::process::Command::new(tar);
     cmd.arg("-xf").arg(zip).arg("-C").arg(dest).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
     crate::video::hide_window(&mut cmd);
-    let out = cmd.output().map_err(|e| format!("tar.exe tidak bisa dijalankan: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("isi ekstensi gagal diekstrak: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    let mut child = cmd.spawn().map_err(|e| format!("tar.exe tidak bisa dijalankan: {e}"))?;
+    // Pesan galat dibaca di thread lain supaya tar.exe tidak tertahan saat pipanya penuh.
+    let stderr = child.stderr.take().map(|mut e| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = e.read_to_string(&mut s);
+            s
+        })
+    });
+    // Diawasi: ukuran di daftar isi zip bisa dipalsukan (zip bomb), jadi tar.exe dihentikan
+    // bila hasil ekstrak melewati batas atau ekstraksi terlalu lama.
+    let t0 = std::time::Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            break st;
+        }
+        let too_big = dir_size(dest) > MAX_UNZIPPED;
+        if too_big || t0.elapsed() > std::time::Duration::from_secs(120) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(if too_big { "isi ekstensi terlalu besar setelah diekstrak, dibatalkan".into() } else { "ekstraksi ekstensi terlalu lama, dibatalkan".into() });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    if !status.success() {
+        let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+        return Err(format!("isi ekstensi gagal diekstrak: {}", err.trim()));
     }
     Ok(())
 }
@@ -180,6 +269,7 @@ fn read_manifest(dir: &Path) -> Option<serde_json::Value> {
 /// Pasang isi .crx ke `<data>/extensions/<id>`. Mengembalikan foldernya.
 pub fn install_crx(data: &Path, id: &str, crx: &[u8]) -> Result<PathBuf, String> {
     let (key, zip) = parse_crx(crx, Some(id))?;
+    check_zip(zip)?;
     let base = root(data);
     std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
     let tmp = base.join(format!(".{id}-baru"));
@@ -419,12 +509,19 @@ fn pb_bytes(field: u64, v: &[u8]) -> Vec<u8> {
     out
 }
 
-/// CRX3 dengan kunci publik `key` (tanpa tanda tangan sah: Ovner tidak memeriksanya, sama seperti
-/// folder ekstensi biasa; keamanan unduhan Web Store dari HTTPS Google). Mengembalikan (id, crx).
-pub fn build_crx(key: &[u8], zip: &[u8]) -> (String, Vec<u8>) {
+/// Pesan CRX3 yang ditandatangani kunci `key` untuk isi `zip` (dipakai membuat tanda tangan uji:
+/// `openssl dgst -sha256 -sign kunci.pem` atas hasil ini).
+pub fn crx3_message(key: &[u8], zip: &[u8]) -> Vec<u8> {
+    let signed = pb_bytes(1, &Sha256::digest(key)[..16]);
+    [CRX3_SIGNED, &(signed.len() as u32).to_le_bytes(), &signed, zip].concat()
+}
+
+/// CRX3 dengan kunci publik `key` dan tanda tangan RSA SHA-256 `sig` atas [`crx3_message`].
+/// Mengembalikan (id, crx).
+pub fn build_crx(key: &[u8], sig: &[u8], zip: &[u8]) -> (String, Vec<u8>) {
     let id = id_from_key(key);
     let crx_id = &Sha256::digest(key)[..16];
-    let mut header = pb_bytes(2, &[pb_bytes(1, key), pb_bytes(2, b"sig")].concat());
+    let mut header = pb_bytes(2, &[pb_bytes(1, key), pb_bytes(2, sig)].concat());
     header.extend(pb_bytes(10000, &pb_bytes(1, crx_id)));
     let mut out = b"Cr24".to_vec();
     out.extend_from_slice(&3u32.to_le_bytes());
@@ -435,18 +532,28 @@ pub fn build_crx(key: &[u8], zip: &[u8]) -> (String, Vec<u8>) {
 }
 
 /// Kunci publik RSA uji (DER) untuk ekstensi buatan server uji.
-pub const TEST_KEY_B64: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAltWAeegXaHt30jLpadvsTVHJk+4AIHBZe7zplsx3eJO4Anq0rUvSUto7hZArcUFgRU0GdrJuVcTRuj/MLYHUwCkwwSgX+X6a+zU+N4w+RKbrbhE4My/sEatG11Wdw9k4ah5EFZZf1pIYHY0WoqkOMyyN/aOlpgTwSz8PEHH1/1QwvLdSIJAyG8orCE4drvsF18Cf46ldu/YmeiViskqtxsNEVt9UdIkFqiecrhzo5rQlR0XUzQS6RYdngsKJkR/ikceGoOI/Gme1Rut6L+hMqI9SaNHW9uTzsjWH9Yo30hk3T/OZeEwUSA+K9L/E+a271DLau9lBFs24YWXJkhQExQIDAQAB";
+pub const TEST_KEY_B64: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuL+wSAG5E9Pkdht0ghqiej0I5a4aykf0E2SiRBRwEnxPF0gfCNUC/al3mmEYZbE4ivuSQjsvdEjQWpzOlXtzC6hWEvoidjcIQMA+dqOq2FZxFzn4UdEyc3u8mYy+eWSf4ZKoC4ub1vf3OgSxSTzknwlOjBLzXQd2GBG3tJJ8oO7lnTskIxqIXHZmVKnNAlGfRDTj/LCOdZxUxE0PhFHGUg+slHC6QqbbWU4zKSun+A8jpQKFV27SNN/QbO4m8/Fl0G3Yw42whnhiFvGoN7gRxyePfAFA76k4So123AJBXoEiQMvsyFmRpkPyzNCqyD9/r/jZfnjcdfJ1GUzE5PGofQIDAQAB";
 
-/// Ekstensi uji: skrip konten menandai halaman, panel samping berjudul "Panel Uji Ovner".
-pub fn test_crx() -> (String, Vec<u8>) {
+/// Tanda tangan RSA SHA-256 kunci uji (kunci privatnya hanya dipakai sekali saat membuat nilai
+/// ini, tidak disimpan) atas [`crx3_message`] untuk isi [`test_zip`]. Isi ekstensi uji berubah =
+/// tanda tangan ini harus dibuat ulang dengan kunci baru (dan TEST_KEY_B64 ikut diganti).
+pub const TEST_SIG_B64: &str = "ZqrgRaYaijyf5F//9DFsyW7mXs9oWkRe/Ne/u7kNYTn4h7KOouMi8NbraMAFmL1IkQsq2qwn62IPlsDJnNtAq4LJDbMK6Cj+YAupp6LpOb+zBt8aKXYlopyrG7c3Dhuc6jciVOg3Y62nUmmQKqXpZVHizFAws7pxGLFk3heZuntA3whfJGZ0IbEyMbgW2Ie3XCBoJ621TjYV3UOVYZsZQq1cxQNhkKyThWiHa+//IBBmUl+1evf0CzaDak7J5CO/B6ghj5cb0VeXb+VAFUimhSGD1dwWABjxM/yezucCOg5Bpax/w4b62aKAhDuE3pmHLtu4DJKPV0BjzHAyjIDAIA==";
+
+/// Isi ekstensi uji: skrip konten menandai halaman, panel samping berjudul "Panel Uji Ovner".
+pub fn test_zip() -> Vec<u8> {
     let manifest = br#"{"manifest_version":3,"name":"Ovner Uji Ekstensi","version":"1.0",
 "content_scripts":[{"matches":["http://127.0.0.1/*"],"js":["cs.js"],"run_at":"document_end"}],
 "side_panel":{"default_path":"panel.html"},"permissions":["storage"]}"#;
     let cs = b"document.documentElement.setAttribute('data-ovner-ext','1');";
     let panel = b"<!doctype html><title>Panel Uji Ovner</title><p id=p>panel ekstensi</p>";
-    let zip = zip_stored(&[("manifest.json", manifest), ("cs.js", cs), ("panel.html", panel)]);
+    zip_stored(&[("manifest.json", manifest), ("cs.js", cs), ("panel.html", panel)])
+}
+
+/// Ekstensi uji bertanda tangan sah: (id, crx).
+pub fn test_crx() -> (String, Vec<u8>) {
     let key = base64::prelude::BASE64_STANDARD.decode(TEST_KEY_B64).unwrap_or_default();
-    build_crx(&key, &zip)
+    let sig = base64::prelude::BASE64_STANDARD.decode(TEST_SIG_B64).unwrap_or_default();
+    build_crx(&key, &sig, &test_zip())
 }
 
 #[cfg(test)]
@@ -480,6 +587,47 @@ mod tests {
         assert!(zip.starts_with(b"PK\x03\x04"));
         assert!(parse_crx(&crx, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")).is_err());
         assert!(parse_crx(b"PK\x03\x04", None).is_err());
+        check_zip(zip).unwrap();
+    }
+
+    #[test]
+    fn crx_yang_diubah_ditolak() {
+        let (id, crx) = test_crx();
+        // Satu byte isi zip diubah: tanda tangan tidak cocok lagi.
+        let mut t = crx.clone();
+        let last = t.len() - 30;
+        t[last] ^= 1;
+        assert!(parse_crx(&t, Some(&id)).unwrap_err().contains("tanda tangan"));
+        // Isi lain dengan tanda tangan lama.
+        let key = base64::prelude::BASE64_STANDARD.decode(TEST_KEY_B64).unwrap();
+        let sig = base64::prelude::BASE64_STANDARD.decode(TEST_SIG_B64).unwrap();
+        let (_, other) = build_crx(&key, &sig, &zip_stored(&[("manifest.json", b"{}")]));
+        assert!(parse_crx(&other, Some(&id)).is_err());
+        // Tanda tangan sampah.
+        let (_, junk) = build_crx(&key, &[7u8; 256], &test_zip());
+        assert!(parse_crx(&junk, Some(&id)).is_err());
+        // CRX2 ditolak.
+        let mut v2 = crx.clone();
+        v2[4] = 2;
+        assert!(parse_crx(&v2, None).is_err());
+    }
+
+    #[test]
+    fn zip_berbahaya_ditolak() {
+        assert!(check_zip(&zip_stored(&[("a/b.js", b"x")])).is_ok());
+        assert!(check_zip(&zip_stored(&[("../keluar.js", b"x")])).is_err());
+        assert!(check_zip(&zip_stored(&[("a/../../keluar.js", b"x")])).is_err());
+        assert!(check_zip(&zip_stored(&[("/abs.js", b"x")])).is_err());
+        assert!(check_zip(&zip_stored(&[("C:x.js", b"x")])).is_err());
+        assert!(check_zip(&zip_stored(&[("..\\keluar.js", b"x")])).is_err());
+        // Ukuran setelah ekstrak yang tertulis di daftar isi: 2 × 300 MB > batas.
+        let mut z = zip_stored(&[("a", b"x"), ("b", b"y")]);
+        let cd = u32le(&z, z.len() - 6).unwrap();
+        for at in [cd, cd + 47] {
+            z[at + 24..at + 28].copy_from_slice(&(300u32 << 20).to_le_bytes());
+        }
+        assert!(check_zip(&z).unwrap_err().contains("terlalu besar"));
+        assert!(check_zip(b"bukan zip").is_err());
     }
 
     #[test]

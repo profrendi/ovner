@@ -41,6 +41,7 @@ mod logging;
 mod metrics;
 mod heap;
 mod extensions;
+mod rsasig;
 mod selftest;
 mod citest;
 mod testserver;
@@ -614,6 +615,15 @@ fn host_of(url: &str) -> Option<String> {
     url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string))
 }
 
+/// Dua alamat seasal (skema, host, port sama). Tidak memakai `Url::origin()` supaya alamat
+/// `blob:` bersarang dari halaman tidak bisa memicu rekursi dalam.
+fn same_origin(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default(),
+        _ => false,
+    }
+}
+
 /// https:// untuk alamat http:// publik (pengaturan "Naikkan ke HTTPS").
 fn upgrade_https(url: &str) -> Option<String> {
     let rest = url.strip_prefix("http://")?;
@@ -655,7 +665,9 @@ struct PageSubs {
 enum UserEvent {
     /// Pesan dari toolbar/daftar tab jendela nomor `.0`.
     Toolbar(u32, String),
-    Content(u64, String),
+    /// Pesan dari halaman tab: (tab, alamat dokumen pengirim, isi). Alamat None = dibuat Ovner
+    /// sendiri (mis. Ctrl+J yang ditangkap WebView2), bukan oleh halaman.
+    Content(u64, Option<String>, String),
     Title(u64, String),
     PageLoad(u64, PageLoadEvent, String),
     /// Jendela baru diminta halaman tab `opener`.
@@ -1371,12 +1383,12 @@ fn build_tab_view(
     #[cfg(not(windows))]
     let builder = {
         let p_ipc = p_ipc.clone();
-        builder.with_ipc_handler(move |req| send(&p_ipc, UserEvent::Content(id, req.body().clone())))
+        builder.with_ipc_handler(move |req| send(&p_ipc, UserEvent::Content(id, Some(req.uri().to_string()), req.body().clone())))
     };
     let parent = tenv.window.upgrade().ok_or(wry::Error::MessageSender)?;
     let wv = builder.build_as_child(&*parent)?;
     #[cfg(windows)]
-    win::on_message(&wv, move |body| send(&p_ipc, UserEvent::Content(id, body)));
+    win::on_message(&wv, move |source, body| send(&p_ipc, UserEvent::Content(id, Some(source), body)));
     win::tune_webview(&wv, &s);
     for (method, params) in shields::identity_overrides(&s, &win::user_agent(&wv)) {
         win::cdp(&wv, method, &params);
@@ -1426,7 +1438,7 @@ fn build_tab_view(
         let p_dlg = tenv.proxy.clone();
         win::on_download_dialog(&wv, move || send(&p_dlg, UserEvent::DlDialog(id)));
         let p_j = tenv.proxy.clone();
-        win::on_ctrl_j(&wv, move || send(&p_j, UserEvent::Content(id, r#"{"t":"key","k":"downloads"}"#.into())));
+        win::on_ctrl_j(&wv, move || send(&p_j, UserEvent::Content(id, None, r#"{"t":"key","k":"downloads"}"#.into())));
     }
     let p_dl = tenv.proxy.clone();
     let (dl_settings, dl_skip) = (tenv.settings.clone(), tenv.dl_skip.clone());
@@ -7219,15 +7231,28 @@ setTimeout(function(){location.reload();},0);return "dimuat";
         });
     }
 
-    fn on_content(&mut self, id: u64, body: &str) -> bool {
+    /// Pesan dari halaman tab. `source` = alamat dokumen pengirim (None = dibuat Ovner sendiri).
+    fn on_content(&mut self, id: u64, source: Option<&str>, body: &str) -> bool {
         let Some(i) = self.tab_index(id) else { return false };
         let Ok(msg) = serde_json::from_str::<Value>(body) else { return false };
         let current_url = self.tabs[i].webview.as_ref().and_then(|w| w.url().ok()).unwrap_or_default();
-        let internal = internal_page(&current_url).map(str::to_string);
         let kind = msg["t"].as_str().unwrap_or("");
         if std::env::var_os("OVNER_DEBUG").is_some() {
-            log(&format!("pesan tab {id}: {kind} ({} byte) url={current_url}", body.len()));
+            log(&format!("pesan tab {id}: {kind} ({} byte) url={current_url} dari={}", body.len(), source.unwrap_or("ovner")));
         }
+        // Skrip Ovner hanya berjalan di bingkai utama, jadi pesan sah selalu datang dari dokumen
+        // seasal dengan alamat tab. Pesan dari iframe situs lain (atau dari halaman lama yang
+        // sudah ditinggalkan) ditolak: kalau tidak, iframe bisa meminta sandi situs induk atau
+        // perintah halaman internal.
+        if let Some(src) = source {
+            if !same_origin(src, &current_url) {
+                if std::env::var_os("OVNER_DEBUG").is_some() {
+                    log(&format!("pesan tab {id} ditolak: {src} bukan asal {current_url}"));
+                }
+                return false;
+            }
+        }
+        let internal = internal_page(&current_url).map(str::to_string);
         // Perintah halaman internal hanya diterima dari halaman internal.
         if internal.is_none() && !matches!(kind, "key" | "url" | "page" | "cos" | "pick" | "pw-query" | "pw-capture" | "pw-fill" | "anubis" | "paste" | "dirty" | "clean" | "video-dl" | "video-never" | "video-settings" | "codec-hw" | "page-lang" | "tr-req" | "tr-progress" | "tr-lang" | "tr-device" | "read-text" | "tr-sel" | "tr-copy" | "ai-page" | "yt-api" | "yt-mpv") {
             return false;
@@ -7398,8 +7423,15 @@ setTimeout(function(){location.reload();},0);return "dimuat";
                 }
             }
             "key" => {
+                let k = msg["k"].as_str().unwrap_or("");
+                // Dari halaman: hanya saat tombol pintasannya benar-benar ditekan, supaya skrip
+                // situs tidak bisa menutup tab atau membuka halaman Ovner sendiri. Pindah ke
+                // kolom alamat/cari tidak berbahaya dan tetap diterima (F6 sering ditekan singkat).
+                if source.is_some() && !matches!(k, "address" | "findbar") && !win::shortcut_key_down() {
+                    return false;
+                }
                 if i == self.active {
-                    return self.on_key(msg["k"].as_str().unwrap_or(""));
+                    return self.on_key(k);
                 }
             }
             "url" => {
@@ -10385,7 +10417,7 @@ fn main() {
             },
             Event::UserEvent(ev) => match ev {
                 UserEvent::Toolbar(_, body) => restart = app.on_toolbar(&body),
-                UserEvent::Content(id, body) => restart = app.on_content(id, &body),
+                UserEvent::Content(id, source, body) => restart = app.on_content(id, source.as_deref(), &body),
                 UserEvent::Title(id, title) => {
                     if let Some(i) = app.tab_index(id) {
                         app.tabs[i].title = title.clone();
@@ -10978,6 +11010,21 @@ mod tests {
         ns.no_search = true;
         assert_eq!(to_url("harga emas", &ns), None);
         assert_eq!(to_url("kompas.com", &ns).as_deref(), Some("https://kompas.com"));
+    }
+
+    #[test]
+    fn message_origin() {
+        assert!(same_origin("https://bank.example/login?x=1", "https://bank.example/home"));
+        assert!(same_origin("https://bank.example:443/", "https://bank.example/"));
+        assert!(same_origin(&internal_url("settings"), &format!("{}#bagian", internal_url("settings"))));
+        assert!(!same_origin("https://iklan.example/", "https://bank.example/"), "iframe situs lain");
+        assert!(!same_origin("http://bank.example/", "https://bank.example/"), "skema lain");
+        assert!(!same_origin("https://bank.example:8443/", "https://bank.example/"), "port lain");
+        assert!(!same_origin("https://evil.example/", &internal_url("settings")), "situs ke halaman internal");
+        assert!(!same_origin(&internal_url("newtab"), &internal_url("settings")), "halaman internal lain");
+        assert!(!same_origin("blob:https://bank.example/1", "https://bank.example/"));
+        assert!(!same_origin("", "https://bank.example/"));
+        assert!(!same_origin("https://bank.example/", ""));
     }
 
     #[test]

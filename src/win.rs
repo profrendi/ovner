@@ -1315,6 +1315,17 @@ mod imp {
         }
     }
 
+    /// Tombol pintasan browser (Ctrl, Alt, F6, atau Shift+Esc) sedang ditekan pengguna. Pesan
+    /// `key` dari halaman hanya dijalankan bila ini benar, supaya skrip situs tidak bisa
+    /// menutup tab atau membuka halaman Ovner tanpa tombol yang ditekan.
+    pub fn shortcut_key_down() -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_F6, VK_MENU, VK_SHIFT};
+        unsafe {
+            let down = |vk: i32| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
+            down(VK_CONTROL.0 as i32) || down(VK_MENU.0 as i32) || down(VK_F6.0 as i32) || (down(VK_SHIFT.0 as i32) && down(VK_ESCAPE.0 as i32))
+        }
+    }
+
     static CRASH_LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
     /// Catat crash tingkat Windows (akses memori ilegal di COM/WebView2, dsb.) ke ovner.log:
@@ -1519,7 +1530,9 @@ mod imp {
     /// `window.ipc` di setiap frame seperti wry. Properti itu tidak bisa dihapus dan bentrok
     /// dengan situs yang punya variabel `ipc` sendiri (Infor LN/GWT: "Identifier 'ipc' has
     /// already been declared" → aplikasi hitam).
-    pub fn on_message(webview: &wry::WebView, cb: impl Fn(String) + 'static) {
+    /// `cb(sumber, isi)`: sumber = alamat dokumen pengirim menurut WebView2 (tidak bisa
+    /// dipalsukan halaman); kosong bila tidak terbaca.
+    pub fn on_message(webview: &wry::WebView, cb: impl Fn(String, String) + 'static) {
         use webview2_com::WebMessageReceivedEventHandler;
         use windows::core::PWSTR;
         use wry::WebViewExtWindows;
@@ -1527,7 +1540,10 @@ mod imp {
             if let Some(args) = args {
                 let mut js = PWSTR::null();
                 if unsafe { args.TryGetWebMessageAsString(&mut js) }.is_ok() {
-                    cb(webview2_com::take_pwstr(js));
+                    let body = webview2_com::take_pwstr(js);
+                    let mut src = PWSTR::null();
+                    let source = if unsafe { args.Source(&mut src) }.is_ok() { webview2_com::take_pwstr(src) } else { String::new() };
+                    cb(source, body);
                 }
             }
             Ok(())
@@ -3170,6 +3186,9 @@ mod imp {
         None
     }
     pub fn paste_hotkey_down() -> bool {
+        false
+    }
+    pub fn shortcut_key_down() -> bool {
         false
     }
 }
