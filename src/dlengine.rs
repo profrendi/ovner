@@ -64,6 +64,7 @@ struct Head {
     status: u16,
     /// Alamat akhir setelah pengalihan (mirror yang benar-benar melayani).
     final_url: Option<String>,
+    location: Option<String>,
     etag: Option<String>,
     last_modified: Option<String>,
     /// Ukuran lengkap dari `Content-Range: bytes a-b/TOTAL`.
@@ -90,6 +91,9 @@ fn parse_head(raw: &str) -> Head {
             continue;
         }
         let Some((k, v)) = line.split_once(':') else { continue };
+        if k.trim().eq_ignore_ascii_case("location") {
+            h.location = Some(v.trim().to_string());
+        }
         if k.trim().eq_ignore_ascii_case("etag") {
             h.etag = Some(v.trim().to_string());
         } else if k.trim().eq_ignore_ascii_case("last-modified") {
@@ -646,9 +650,53 @@ fn worker(sh: &Shared, idx: usize) {
 // ---------------------------------------------------------------------------
 // HTTP
 
+impl Request {
+    /// Pindah ke alamat lain (pengalihan/mirror). Cookie dari WebView2 hanya boleh dikirim ke
+    /// asal (skema+host+port) yang sama; ke asal lain dibuang supaya tidak bocor ke pihak ketiga.
+    pub fn redirect_to(&mut self, target: String) {
+        let same_origin = match (url::Url::parse(&self.url), url::Url::parse(&target)) {
+            (Ok(a), Ok(b)) => a.origin() == b.origin(),
+            _ => false,
+        };
+        if !same_origin {
+            self.headers.retain(|(k, _)| !k.trim().eq_ignore_ascii_case("cookie"));
+        }
+        self.url = target;
+    }
+}
+
 /// GET (dengan rentang byte opsional). `on_data` mengembalikan false untuk berhenti.
+/// Permintaan bercookie mengikuti pengalihan sendiri: WinHTTP meneruskan semua header tambahan
+/// (termasuk Cookie) ke tujuan pengalihan mana pun, jadi tiap tujuan diperiksa dulu.
 #[cfg(windows)]
 fn http_get(req: &Request, range: Option<(u64, u64)>, on_data: &mut dyn FnMut(&[u8]) -> bool) -> Result<Head, String> {
+    if !req.headers.iter().any(|(k, _)| k.trim().eq_ignore_ascii_case("cookie")) {
+        return http_get_once(req, range, on_data, false);
+    }
+    let mut req = req.clone();
+    for hop in 0..=10 {
+        // Isi respons 3xx tidak pernah sampai ke `on_data` (body_ok hanya 200/206).
+        let mut head = http_get_once(&req, range, on_data, true)?;
+        if !matches!(head.status, 301 | 302 | 303 | 307 | 308) {
+            head.final_url = Some(req.url);
+            return Ok(head);
+        }
+        let Some(location) = head.location.as_deref() else { return Ok(head) };
+        if hop == 10 {
+            break;
+        }
+        let from = url::Url::parse(&req.url).map_err(|e| e.to_string())?;
+        let to = from.join(location).map_err(|e| e.to_string())?;
+        if !matches!(to.scheme(), "http" | "https") || (from.scheme() == "https" && to.scheme() == "http") {
+            return Err("tujuan pengalihan tidak aman".into());
+        }
+        req.redirect_to(to.to_string());
+    }
+    Err("terlalu banyak pengalihan".into())
+}
+
+#[cfg(windows)]
+fn http_get_once(req: &Request, range: Option<(u64, u64)>, on_data: &mut dyn FnMut(&[u8]) -> bool, manual_redirect: bool) -> Result<Head, String> {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Networking::WinHttp::*;
     let u = url::Url::parse(&req.url).map_err(|e| e.to_string())?;
@@ -715,6 +763,9 @@ fn http_get(req: &Request, range: Option<(u64, u64)>, on_data: &mut dyn FnMut(&[
             let _ = WinHttpSetTimeouts(hreq, 10_000, 10_000, 30_000, w);
         }
         let result = (|| {
+            if manual_redirect {
+                WinHttpSetOption(Some(hreq as *const _), WINHTTP_OPTION_DISABLE_FEATURE, Some(&WINHTTP_DISABLE_REDIRECTS.to_le_bytes()[..])).map_err(|e| e.to_string())?;
+            }
             WinHttpSendRequest(hreq, None, None, 0, 0, 0).map_err(|e| e.to_string())?;
             WinHttpReceiveResponse(hreq, std::ptr::null_mut()).map_err(|e| e.to_string())?;
             let mut len = 0u32;
