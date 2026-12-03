@@ -16,12 +16,9 @@ static RECENT: AtomicUsize = AtomicUsize::new(0);
 #[inline]
 fn grew(n: usize) {
     let v = NOW.fetch_add(n, Relaxed) + n;
-    if v > PEAK.load(Relaxed) {
-        PEAK.store(v, Relaxed);
-    }
-    if v > RECENT.load(Relaxed) {
-        RECENT.store(v, Relaxed);
-    }
+    // fetch_max: load lalu store bisa menimpa puncak lebih besar yang ditulis thread lain.
+    PEAK.fetch_max(v, Relaxed);
+    RECENT.fetch_max(v, Relaxed);
 }
 
 unsafe impl GlobalAlloc for Counting {

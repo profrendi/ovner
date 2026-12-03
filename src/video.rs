@@ -776,11 +776,29 @@ pub fn safe_name(title: &str) -> String {
 /// Buang ekstensi yang dikenal dari nama berkas yang diketik pengguna.
 pub fn strip_ext(name: &str) -> &str {
     for ext in [".mp4", ".m4a", ".mp3", ".opus", ".flac", ".webm", ".mkv"] {
-        if name.len() > ext.len() && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext) {
-            return &name[..name.len() - ext.len()];
+        // `get` (bukan indeks langsung): batas potong bisa jatuh di tengah karakter UTF-8
+        // (judul berakhiran huruf Jepang/emoji), dan indeks langsung akan panic = browser mati.
+        let cut = name.len().saturating_sub(ext.len());
+        if cut > 0 && name.get(cut..).is_some_and(|tail| tail.eq_ignore_ascii_case(ext)) {
+            return &name[..cut];
         }
     }
     name
+}
+
+#[cfg(test)]
+mod strip_ext_tests {
+    use super::strip_ext;
+
+    #[test]
+    fn strip_ext_aman_untuk_utf8() {
+        assert_eq!(strip_ext("Lagu.MP4"), "Lagu");
+        assert_eq!(strip_ext("音楽.mp3"), "音楽");
+        assert_eq!(strip_ext("日本"), "日本");
+        assert_eq!(strip_ext("🎵🎵"), "🎵🎵");
+        assert_eq!(strip_ext(".mp4"), ".mp4");
+        assert_eq!(strip_ext("video"), "video");
+    }
 }
 
 /// Argumen yt-dlp untuk sebuah pilihan.

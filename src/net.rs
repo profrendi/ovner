@@ -118,8 +118,14 @@ mod imp {
             loop {
                 let mut n = 0u32;
                 WinHttpReadData(req.0, chunk.as_mut_ptr() as *mut _, chunk.len() as u32, &mut n).map_err(|e| e.to_string())?;
-                if n == 0 || out.len() > 32 * 1024 * 1024 {
+                if n == 0 {
                     break;
+                }
+                // Dulu dipotong diam-diam lalu dikembalikan sebagai Ok: pemanggil (mis. unduhan
+                // ekstensi) menerima isi rusak tanpa tahu. Lebih baik gagal dengan jelas.
+                const MAX_BODY: usize = 32 * 1024 * 1024;
+                if out.len() + n as usize > MAX_BODY {
+                    return Err(format!("jawaban server lebih dari {} MB", MAX_BODY >> 20));
                 }
                 out.extend_from_slice(&chunk[..n as usize]);
             }
