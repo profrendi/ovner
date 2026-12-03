@@ -52,10 +52,11 @@ struct Latest {
 /// walaupun rilis GitHub atau unduhannya diubah orang lain.
 pub const UPDATE_PUBLIC_KEY: &str = "bxLf9EtUrIzzyww9yT9aOXceX0ygJwHXCTCIvgA0FXI=";
 
-/// Pesan yang ditandatangani untuk satu update.
-pub fn signed_message(version: &str, build: u64, sha256: &str) -> String {
-    format!("ovner-update\n{version}\n{build}\n{}", sha256.trim().to_ascii_lowercase())
-}
+/// Pesan yang ditandatangani untuk satu update; formatnya dipakai bersama dengan penanda tangan
+/// CI (`examples/sign_update.rs`).
+#[path = "updsig.rs"]
+mod updsig;
+pub use updsig::signed_message;
 
 /// Periksa tanda tangan update. Ok(true) = sah, Ok(false) = tidak ada tanda tangan, Err = salah.
 pub fn verify_signature(version: &str, build: u64, sha256: &str, sig_b64: &str) -> Result<bool, String> {
@@ -205,7 +206,9 @@ mod tests {
 
     #[test]
     fn update_signature() {
-        // Dibuat dengan tools/sign_update.py dan kunci privat pasangan UPDATE_PUBLIC_KEY.
+        // Dibuat dengan penanda tangan CI (dulu tools/sign_update.py, kini examples/sign_update.rs;
+        // keduanya menghasilkan tanda tangan yang sama karena Ed25519 deterministik) dan kunci
+        // privat pasangan UPDATE_PUBLIC_KEY. Uji ini juga menjaga format signed_message.
         let sig = "rmGmg/mpzZ48Xux4FuHtIWo0v+CZ065+dUYOkGSxriwUQrj6K7AIHcAoFmN/lPKknMpkWDY9GoJpXFYRYi5qBQ==";
         assert_eq!(verify_signature("0.8.13", 99, "ABCDEF0123", sig), Ok(true));
         assert!(verify_signature("0.8.14", 99, "abcdef0123", sig).is_err(), "versi lain");

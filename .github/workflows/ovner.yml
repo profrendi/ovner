@@ -137,10 +137,9 @@ jobs:
       - name: Kemas (stabil)
         shell: pwsh
         env:
-          # Kunci privat Ed25519 penanda tangan update (lihat tools/sign_update.py).
+          # Kunci privat Ed25519 penanda tangan update (lihat examples/sign_update.rs).
           OVNER_SIGN_KEY: ${{ secrets.OVNER_SIGN_KEY }}
         run: |
-          python -m pip install --quiet cryptography
           $ver = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           "OVNER_VERSION=$ver" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           @'
@@ -156,7 +155,9 @@ jobs:
           Remove-Item -Recurse "$dir/Ovner"
           $hash = (Get-FileHash "$dir/Ovner-Setup.exe" -Algorithm SHA256).Hash.ToLower()
           $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/Ovner-Setup.exe"
-          $sig = (python tools/sign_update.py $ver $build $hash | Out-String).Trim()
+          # Sudah dikompilasi oleh `cargo test` (contoh ikut dibangun), jadi ini cepat.
+          $sig = (cargo run --quiet --example sign_update -- $ver $build $hash | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "Tanda tangan update gagal (kode $LASTEXITCODE): rilis dibatalkan" }
           if (-not $sig) { "PERINGATAN: OVNER_SIGN_KEY belum diatur, update tidak ditandatangani." }
           [ordered]@{ version = $ver; url = $url; sha256 = $hash; build = [int]$build; sig = $sig } |
             ConvertTo-Json | Set-Content -Encoding utf8NoBOM "$dir/ovner-latest.json"

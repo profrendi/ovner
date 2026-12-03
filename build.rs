@@ -16,19 +16,21 @@ fn main() {
     let lock = std::fs::read_to_string("Cargo.lock").unwrap_or_default();
     let mut parts = Vec::new();
     for name in ["wry", "tao", "webview2-com", "windows", "adblock", "tray-icon", "ed25519-dalek"] {
-        let mut found = None;
+        let header = format!("name = \"{name}\"");
+        // Cargo.lock mengurutkan paket bernama sama berdasarkan versi secara menaik, jadi yang
+        // terakhir adalah versi tertinggi bila ada beberapa (mis. windows 0.61 dan 0.62).
         let mut lines = lock.lines();
+        let mut latest = None;
         while let Some(l) = lines.next() {
-            if l.trim() == format!("name = \"{name}\"") {
-                found = lines.next().and_then(|v| v.trim().strip_prefix("version = \"")).map(|v| v.trim_end_matches('"').to_string());
-                // Ambil versi tertinggi bila ada beberapa (mis. windows 0.61 dan 0.62).
-                if let Some(v) = &found {
-                    parts.retain(|p: &String| !p.starts_with(&format!("{name} ")));
-                    parts.push(format!("{name} {v}"));
+            if l.trim() == header {
+                if let Some(v) = lines.next().and_then(|v| v.trim().strip_prefix("version = \"")) {
+                    latest = Some(v.trim_end_matches('"'));
                 }
             }
         }
-        let _ = found;
+        if let Some(v) = latest {
+            parts.push(format!("{name} {v}"));
+        }
     }
     println!("cargo:rustc-env=OVNER_COMPONENTS={}", parts.join(", "));
 
