@@ -283,14 +283,36 @@ mod imp {
         cache.retain(|pid, _| candidates.contains(pid));
         let mut out = vec![(me, "ovner".to_string())];
         for pid in candidates {
-            let kind = cache.entry(pid).or_insert_with(|| unsafe {
-                let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return None };
-                let k = command_line(h).and_then(|c| classify(&c, &user_data));
-                let _ = CloseHandle(h);
-                k
-            });
+            let kind = if let Some(cached) = cache.get(&pid) {
+                cached.clone()
+            } else {
+                let cmd = unsafe {
+                    match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                        Ok(h) => {
+                            let c = command_line(h);
+                            let _ = CloseHandle(h);
+                            c
+                        }
+                        Err(_) => None,
+                    }
+                };
+                match cmd {
+                    Some(c) => {
+                        let k = classify(&c, &user_data);
+                        // None (proses WebView2 aplikasi lain) baru boleh diingat bila user_data
+                        // sudah diketahui; sebelum itu semua proses tampak "bukan milik Ovner".
+                        if k.is_some() || !user_data.is_empty() {
+                            cache.insert(pid, k.clone());
+                        }
+                        k
+                    }
+                    // Gagal sementara (mis. proses renderer baru mulai): jangan diingat permanen,
+                    // dulu proses Ovner itu hilang dari pemantau RAM/CPU dan mode hemat selamanya.
+                    None => None,
+                }
+            };
             if let Some(k) = kind {
-                out.push((pid, k.clone()));
+                out.push((pid, k));
             }
         }
         out
@@ -371,21 +393,33 @@ mod imp {
                 if r != PDH_MORE_DATA || size == 0 {
                     return Vec::new();
                 }
-                // Penyangga u64 agar item (berisi pointer dan f64) sejajar.
-                let mut buf = vec![0u64; (size as usize).div_ceil(8) + 1];
-                let ptr = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-                if PdhGetFormattedCounterArrayW(counter, fmt, &mut size, &mut count, Some(ptr)) != 0 {
-                    return Vec::new();
+                // Instance GPU bisa bertambah di antara dua panggilan (PDH_MORE_DATA lagi): dulu
+                // langsung kosong sehingga GPU terbaca 0. Ulangi maks. 3 kali dengan ukuran baru.
+                for _ in 0..3 {
+                    if size == 0 || size > 16 << 20 {
+                        return Vec::new();
+                    }
+                    // Penyangga u64 agar item (berisi pointer dan f64) sejajar.
+                    let mut buf = vec![0u64; (size as usize).div_ceil(8) + 1];
+                    let ptr = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+                    let r = PdhGetFormattedCounterArrayW(counter, fmt, &mut size, &mut count, Some(ptr));
+                    if r == PDH_MORE_DATA {
+                        continue;
+                    }
+                    if r != 0 || (count as usize).saturating_mul(std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>()) > buf.len() * 8 {
+                        return Vec::new();
+                    }
+                    let items = std::slice::from_raw_parts(ptr, count as usize);
+                    return items
+                        .iter()
+                        .filter(|it| it.FmtValue.CStatus == 0 && !it.szName.is_null())
+                        .map(|it| {
+                            let v = if large { it.FmtValue.Anonymous.largeValue as f64 } else { it.FmtValue.Anonymous.doubleValue };
+                            (it.szName.to_string().unwrap_or_default(), v)
+                        })
+                        .collect();
                 }
-                let items = std::slice::from_raw_parts(ptr, count as usize);
-                items
-                    .iter()
-                    .filter(|it| it.FmtValue.CStatus == 0 && !it.szName.is_null())
-                    .map(|it| {
-                        let v = if large { it.FmtValue.Anonymous.largeValue as f64 } else { it.FmtValue.Anonymous.doubleValue };
-                        (it.szName.to_string().unwrap_or_default(), v)
-                    })
-                    .collect()
+                Vec::new()
             }
         }
 

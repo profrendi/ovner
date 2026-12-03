@@ -42,6 +42,9 @@ pub struct FilterCtx {
 
 pub use crate::shields::base_domain;
 
+/// Jumlah pencarian DNS CNAME yang sedang berjalan (masing-masing satu thread).
+static CNAME_INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Pemeriksaan CNAME untuk subdomain situs sendiri (tempat pelacak biasa menyamar).
 /// Pencarian DNS dilakukan di thread latar; permintaan pertama ke host baru dibiarkan lewat.
 fn cname_blocked(ctx: &FilterCtx, uri: &str, host: &str, page: &str, rtype: &str) -> bool {
@@ -54,6 +57,13 @@ fn cname_blocked(ctx: &FilterCtx, uri: &str, host: &str, page: &str, rtype: &str
         Some(Some(cname)) => ctx.blocker.borrow().should_block_cname(uri, &cname, page, rtype),
         Some(None) => false,
         None => {
+            use std::sync::atomic::Ordering::AcqRel;
+            // Maks. 8 thread DNS bersamaan: halaman dengan ratusan subdomain acak dulu bisa membuat
+            // ratusan thread sekaligus. Yang terlewat dicoba lagi pada permintaan berikutnya.
+            if CNAME_INFLIGHT.fetch_add(1, AcqRel) >= 8 {
+                CNAME_INFLIGHT.fetch_sub(1, AcqRel);
+                return false;
+            }
             if let Ok(mut m) = ctx.cname.lock() {
                 // Batas ukuran: sesi berhari-hari di situs bersubdomain unik tidak boleh membuat
                 // cache ini terus membesar.
@@ -63,12 +73,26 @@ fn cname_blocked(ctx: &FilterCtx, uri: &str, host: &str, page: &str, rtype: &str
                 m.insert(host.to_string(), None);
             }
             let (cache, h) = (ctx.cname.clone(), host.to_string());
-            std::thread::spawn(move || {
+            // Builder::spawn tidak panic bila OS menolak membuat thread (panic = "abort").
+            let spawned = std::thread::Builder::new().name("ovner-cname".into()).spawn(move || {
+                struct Done;
+                impl Drop for Done {
+                    fn drop(&mut self) {
+                        CNAME_INFLIGHT.fetch_sub(1, AcqRel);
+                    }
+                }
+                let _done = Done;
                 let c = crate::win::cname_of(&h).filter(|c| base_domain(c) != base_domain(&h));
                 if let Ok(mut m) = cache.lock() {
                     m.insert(h, c);
                 }
             });
+            if spawned.is_err() {
+                CNAME_INFLIGHT.fetch_sub(1, AcqRel);
+                if let Ok(mut m) = ctx.cname.lock() {
+                    m.remove(host);
+                }
+            }
             false
         }
     }
@@ -223,9 +247,12 @@ pub fn attach(wv: &wry::WebView, ctx: FilterCtx) -> windows::core::Result<()> {
 pub fn attach_scriptlets(wv: &wry::WebView, ctx: FilterCtx) {
     let core = wv.webview();
     let ids: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    // Sidik skrip yang sudah didaftarkan untuk halaman utama saat ini.
+    let seen: Rc<RefCell<std::collections::HashSet<u64>>> = Rc::new(RefCell::new(std::collections::HashSet::new()));
     let add = {
         let ctx = ctx.clone();
         let ids = ids.clone();
+        let seen = seen.clone();
         Rc::new(move |core: &ICoreWebView2, uri: &str, main: bool| {
             let page_host = url::Url::parse(uri).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
             let (on, features) = {
@@ -250,6 +277,17 @@ pub fn attach_scriptlets(wv: &wry::WebView, ctx: FilterCtx) {
             }
             let host = serde_json::to_string(&page_host).unwrap_or_default();
             let js = format!("(function(){{if(location.hostname!=={host})return;\n{script}\n}})();");
+            {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                js.hash(&mut hasher);
+                let mut seen = seen.borrow_mut();
+                // Iframe yang berulang kali dimuat (SPA, iklan berputar) dulu mendaftarkan skrip
+                // yang sama berkali-kali sampai tab ditutup/berpindah halaman.
+                if (!main && seen.len() >= 64) || !seen.insert(hasher.finish()) {
+                    return;
+                }
+            }
             let ids = ids.clone();
             unsafe {
                 let _ = core.AddScriptToExecuteOnDocumentCreated(
@@ -274,7 +312,7 @@ pub fn attach_scriptlets(wv: &wry::WebView, ctx: FilterCtx) {
         String::new()
     };
     let main = {
-        let (add, ids) = (add.clone(), ids.clone());
+        let (add, ids, seen) = (add.clone(), ids.clone(), seen.clone());
         let ctx2 = ctx.clone();
         NavigationStartingEventHandler::create(Box::new(move |sender, args| {
             let (Some(core), Some(args)) = (sender, args) else { return Ok(()) };
@@ -289,6 +327,7 @@ pub fn attach_scriptlets(wv: &wry::WebView, ctx: FilterCtx) {
             // Mode gelap Chromium per situs (tanpa skrip, tanpa buka ulang Ovner).
             let (m, p) = crate::shields::dark_cdp(&s, &crate::settings::norm_host(&host));
             crate::win::cdp_core(&core, m, p);
+            seen.borrow_mut().clear();
             for id in ids.borrow_mut().drain(..) {
                 unsafe {
                     let _ = core.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
