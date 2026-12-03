@@ -1249,9 +1249,9 @@ mod imp {
 
     /// Salin teks ke clipboard Windows.
     pub fn set_clipboard(text: &str) {
-        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Foundation::{GlobalFree, HANDLE};
         use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
-        use windows::Win32::System::Memory::{GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+        use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
         const CF_UNICODETEXT: u32 = 13;
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
