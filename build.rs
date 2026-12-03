@@ -8,9 +8,6 @@ mod icon;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/icon.rs");
-    // Nomor build dan kanal (stable/nightly) diisi oleh CI lewat option_env!.
-    println!("cargo:rerun-if-env-changed=OVNER_BUILD");
-    println!("cargo:rerun-if-env-changed=OVNER_CHANNEL");
     // Versi komponen utama (dari Cargo.lock) untuk "Tentang Ovner" dan halaman Diagnostik.
     println!("cargo:rerun-if-changed=Cargo.lock");
     let lock = std::fs::read_to_string("Cargo.lock").unwrap_or_default();

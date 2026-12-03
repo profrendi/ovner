@@ -344,8 +344,6 @@ pub struct Settings {
 
     // ---------- sistem ----------
     pub check_updates: bool,
-    /// "stable" atau "nightly".
-    pub update_channel: String,
     pub diagnostics: bool,
     /// Pengukuran tiap menit ke folder metrics (RAM, CPU, GPU, tab, disk, penghitung harian),
     /// disimpan 7 hari, untuk Diagnostik dan paket diagnostik.
@@ -530,7 +528,6 @@ impl Default for Settings {
             parallel_downloading: true,
             extra_browser_args: String::new(),
             check_updates: true,
-            update_channel: "stable".into(),
             diagnostics: false,
             metrics: true,
             devtools: false,
@@ -946,7 +943,6 @@ impl Settings {
         // Download box v2 selalu dipakai (pilihan lama dihapus di 0.8.18).
         self.dl_box_v2 = true;
         self.filter_update_hours = self.filter_update_hours.clamp(1, 24 * 7);
-        pick(&mut self.update_channel, &["stable", "nightly"], "stable");
         if !["off", "cloudflare", "quad9", "adguard", "mullvad", "mullvad_adblock"].contains(&self.secure_dns.as_str()) && !self.secure_dns.starts_with("https://") {
             self.secure_dns = "off".into();
         }

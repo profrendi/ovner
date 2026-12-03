@@ -33,11 +33,8 @@ Browser ringan untuk Windows 10/11, ditulis dengan Rust. Tampilan tersedia dalam
 3. Kalau Windows SmartScreen muncul: **More info → Run anyway** (exe belum ditandatangani).
 
 Ovner memeriksa versi baru saat dibuka; tombol hijau **Update** muncul di toolbar bila ada.
-Ada dua kanal (Pengaturan → Sistem → Kanal update):
-
-- **Stabil**: rilis `ovner-vX.Y.Z`.
-- **Nightly**: prarilis [`ovner-nightly`](https://github.com/profrendi/ovner/releases/tag/ovner-nightly),
-  dibangun ulang setiap ada perubahan. Fitur baru datang lebih dulu, mungkin kurang stabil.
+Hanya ada satu versi: setiap perbaikan yang masuk dan lolos uji langsung terbit sebagai rilis
+`ovner-vX.Y.Z` dengan nomor versi naik otomatis, lalu Ovner memperbarui diri ke sana.
 
 Hapus lewat **Settings → Apps → Installed apps → Ovner → Uninstall**.
 
@@ -998,7 +995,8 @@ interface (Settings → Language; follows Windows by default).
 [Releases](https://github.com/profrendi/ovner/releases/latest) and run it, then choose **Install**
 (Program Files for all users, needs admin; updates ask for admin too) or **Portable** (no admin,
 any folder, data next to the exe). No Visual C++ Redistributable is needed.
-Choose the **Stable** or **Nightly** update channel in Settings → System.
+There is a single release line: every change that passes the tests is published as a new
+version, and Ovner updates itself to it.
 **Portable**: extract **Ovner-Portable.zip** anywhere and run `ovner.exe`; data stays in the
 `Data` folder next to it (saved site logins are tied to the Windows account).
 

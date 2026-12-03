@@ -57,7 +57,7 @@
     let h = "";
     h += tests(r);
     h += card(T("Ringkasan", "Summary"), [
-      [T("Versi Ovner", "Ovner version"), `${esc(r.version)} (${esc(r.channel)})`],
+      [T("Versi Ovner", "Ovner version"), esc(r.version)],
       ["Microsoft Edge WebView2", esc(r.engine) + (r.engineLatest ? ` · ${T("terbaru dari Microsoft", "latest from Microsoft")}: ${esc(r.engineLatest)}` : "")],
       [T("Komponen", "Components"), esc(r.components || "")],
       ["Windows", esc(r.os)],
