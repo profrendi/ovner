@@ -1373,6 +1373,7 @@ mod imp {
         use windows::core::BOOL;
         let Ok(env13) = env.cast::<ICoreWebView2Environment13>() else { return false };
         let _ = std::fs::write(sentinel, b"1");
+        let sentinel_on_err = sentinel.to_path_buf();
         let sentinel = sentinel.to_path_buf();
         let cb = std::cell::RefCell::new(Some(cb));
         let handler = GetProcessExtendedInfosCompletedHandler::create(Box::new(move |res, coll| {
@@ -1437,7 +1438,13 @@ mod imp {
             }
             Ok(())
         }));
-        unsafe { env13.GetProcessExtendedInfos(&handler).is_ok() }
+        let ok = unsafe { env13.GetProcessExtendedInfos(&handler).is_ok() };
+        if !ok {
+            // Gagal langsung: handler tidak akan dipanggil, jadi penanda dihapus di sini. Dulu
+            // penanda tertinggal dan fitur ini dianggap pernah membuat crash (mati permanen).
+            let _ = std::fs::remove_file(&sentinel_on_err);
+        }
+        ok
     }
 
     /// Rekam masalah halaman lewat DevTools (galat JavaScript, pesan konsol, permintaan gagal
@@ -1588,21 +1595,42 @@ mod imp {
             let h = (btn.bottom - btn.top).max(20 * dpi / 96);
             // Gambar teks: putih di atas hitam, lalu kecerahan jadi alpha (teks halus tanpa kotak).
             let dc = CreateCompatibleDC(None);
+            if dc.0.is_null() {
+                return;
+            }
             let size = -12 * dpi / 96;
             let mk = |weight: i32| CreateFontW(size, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, w!("Segoe UI"));
             let (f_reg, f_bold) = (mk(400), mk(600));
+            // Font bawaan DC dipasang kembali sebelum DeleteObject: font yang masih terpilih di DC
+            // tidak bisa dihapus, dulu satu HFONT bocor setiap kali keterangan judul digambar.
+            let mut old_font = HGDIOBJ(std::ptr::null_mut());
             let mut widths = Vec::new();
-            let mut total = 0;
+            let mut total = 0i32;
             for (t, b) in parts {
-                SelectObject(dc, HGDIOBJ(if *b { f_bold.0 } else { f_reg.0 }));
+                let prev = SelectObject(dc, HGDIOBJ(if *b { f_bold.0 } else { f_reg.0 }));
+                if old_font.0.is_null() {
+                    old_font = prev;
+                }
                 let wide: Vec<u16> = t.encode_utf16().collect();
                 let mut sz = SIZE::default();
                 let _ = GetTextExtentPoint32W(dc, &wide, &mut sz);
                 widths.push(sz);
-                total += sz.cx;
+                total = total.saturating_add(sz.cx);
             }
             let pad = 6 * dpi / 96;
-            let wpx = total + pad * 2;
+            let wpx = total.saturating_add(pad.saturating_mul(2));
+            let npx = if wpx > 0 && h > 0 { (wpx as usize).checked_mul(h as usize) } else { None };
+            let release = |bmp: Option<HBITMAP>| {
+                if !old_font.0.is_null() {
+                    SelectObject(dc, old_font);
+                }
+                if let Some(bmp) = bmp {
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                }
+                let _ = DeleteObject(HGDIOBJ(f_reg.0));
+                let _ = DeleteObject(HGDIOBJ(f_bold.0));
+                let _ = DeleteDC(dc);
+            };
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -1616,10 +1644,11 @@ mod imp {
                 ..Default::default()
             };
             let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-                let _ = DeleteDC(dc);
-                return;
-            };
+            let Some(npx) = npx else { return release(None) };
+            let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else { return release(None) };
+            if bits.is_null() {
+                return release(Some(bmp));
+            }
             let old = SelectObject(dc, HGDIOBJ(bmp.0));
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, COLORREF(0x00FF_FFFF));
@@ -1632,7 +1661,7 @@ mod imp {
             }
             let _ = GdiFlush();
             let (r, g, b) = if dark { (232u32, 234, 237) } else { (32u32, 33, 36) };
-            let px = std::slice::from_raw_parts_mut(bits as *mut u32, (wpx * h) as usize);
+            let px = std::slice::from_raw_parts_mut(bits as *mut u32, npx);
             for p in px.iter_mut() {
                 let a = ((*p >> 16) & 0xff).max((*p >> 8) & 0xff).max(*p & 0xff);
                 *p = (a << 24) | ((r * a / 255) << 16) | ((g * a / 255) << 8) | (b * a / 255);
@@ -1643,10 +1672,7 @@ mod imp {
             let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
             let _ = UpdateLayeredWindow(hwnd, None, Some(&dst), Some(&sz), Some(dc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
             SelectObject(dc, old);
-            let _ = DeleteObject(HGDIOBJ(bmp.0));
-            let _ = DeleteObject(HGDIOBJ(f_reg.0));
-            let _ = DeleteObject(HGDIOBJ(f_bold.0));
-            let _ = DeleteDC(dc);
+            release(Some(bmp));
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
     }
@@ -1837,6 +1863,7 @@ mod imp {
 
     /// Minta aliran isi respons `req` lalu mulai membacanya.
     fn take_stream(sender: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2, req: &str, id: u64) {
+        let core = sender.clone();
         cdp_then(sender, "Fetch.takeResponseBodyAsStream", &serde_json::json!({"requestId": req}).to_string(), move |v| {
             let handle = v.as_ref().and_then(|v| v["stream"].as_str()).unwrap_or("").to_string();
             let known = STREAMS.with(|m| {
@@ -1845,7 +1872,10 @@ mod imp {
                 })
             });
             if known.is_none() {
-                // Dibatalkan sebelum aliran didapat.
+                // Dibatalkan sebelum aliran didapat: tutup alirannya supaya tidak tertahan di WebView2.
+                if !handle.is_empty() {
+                    cdp_core(&core, "IO.close", &serde_json::json!({"handle": handle}).to_string());
+                }
                 return;
             }
             if handle.is_empty() {
