@@ -1303,6 +1303,18 @@ mod imp {
         }
     }
 
+    /// Tombol Alt+Shift+V benar-benar sedang ditekan pengguna. Dipakai "Paksa tempel":
+    /// halaman web mana pun bisa mengirim pesan `paste`, jadi clipboard hanya dibaca bila
+    /// kombinasi tombol fisiknya sedang turun (tidak bisa dipalsukan JavaScript).
+    pub fn paste_hotkey_down() -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU, VK_SHIFT};
+        const VK_V: i32 = 0x56;
+        unsafe {
+            let down = |vk: i32| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
+            down(VK_MENU.0 as i32) && down(VK_SHIFT.0 as i32) && down(VK_V)
+        }
+    }
+
     static CRASH_LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
     /// Catat crash tingkat Windows (akses memori ilegal di COM/WebView2, dsb.) ke ovner.log:
@@ -3156,6 +3168,9 @@ mod imp {
     pub fn record_disable(_webview: &wry::WebView) {}
     pub fn read_clipboard() -> Option<String> {
         None
+    }
+    pub fn paste_hotkey_down() -> bool {
+        false
     }
 }
 

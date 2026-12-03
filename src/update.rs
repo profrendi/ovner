@@ -17,6 +17,16 @@ pub fn display_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
+/// Keterangan update yang sudah diunduh ke folder data (instalasi Program Files), ditulis
+/// bersama berkas exe-nya supaya saat dipasang dengan izin admin isinya bisa diperiksa lagi.
+#[derive(Deserialize, serde::Serialize, Debug)]
+struct Staged {
+    version: String,
+    build: u64,
+    sha256: String,
+    sig: String,
+}
+
 #[derive(Deserialize, Debug)]
 struct Latest {
     version: String,
@@ -143,7 +153,17 @@ pub fn check_and_stage(data_dir: &Path) -> Result<Option<String>, String> {
     }
     let label = latest.version.clone();
     if machine {
-        std::fs::write(stage_dir.join("version.txt"), &latest.version).map_err(|e| e.to_string())?;
+        // Catat versi + sha256 + tanda tangan asli. Saat dipasang dengan izin admin,
+        // machine_staged() memeriksa ulang tanda tangan dan isi berkasnya, sehingga berkas
+        // yang ditukar di folder data pengguna tidak bisa dipasang sebagai admin.
+        let staged = Staged {
+            version: latest.version.clone(),
+            build: latest.build,
+            sha256: latest.sha256.trim().to_ascii_lowercase(),
+            sig: latest.sig.clone(),
+        };
+        let json = serde_json::to_vec(&staged).map_err(|e| e.to_string())?;
+        std::fs::write(stage_dir.join("stage.json"), json).map_err(|e| e.to_string())?;
         return Ok(Some(label));
     }
     let _ = std::fs::remove_file(&old);
@@ -156,11 +176,26 @@ pub fn check_and_stage(data_dir: &Path) -> Result<Option<String>, String> {
 }
 
 /// Update Program Files yang sudah diunduh dan lebih baru dari versi ini: (exe, versi).
+/// Tanda tangan rilis dan SHA-256 berkasnya diperiksa lagi di sini: folder data dapat ditulis
+/// proses pengguna biasa, sedangkan exe ini nanti dijalankan dengan izin admin.
 pub fn machine_staged(data_dir: &Path) -> Option<(std::path::PathBuf, String)> {
+    use sha2::{Digest, Sha256};
+
     let dir = data_dir.join("update");
     let exe = dir.join(crate::install::EXE_NAME);
-    let v = std::fs::read_to_string(dir.join("version.txt")).ok()?.trim().to_string();
-    (exe.is_file() && is_newer(&v, env!("CARGO_PKG_VERSION"))).then_some((exe, v))
+    let staged: Staged = serde_json::from_slice(&std::fs::read(dir.join("stage.json")).ok()?).ok()?;
+    if !exe.is_file() || !is_newer(&staged.version, env!("CARGO_PKG_VERSION")) {
+        return None;
+    }
+    if verify_signature(&staged.version, staged.build, &staged.sha256, &staged.sig) != Ok(true) {
+        return None;
+    }
+    let bytes = std::fs::read(&exe).ok()?;
+    let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if !got.eq_ignore_ascii_case(staged.sha256.trim()) {
+        return None;
+    }
+    Some((exe, staged.version))
 }
 
 #[cfg(not(windows))]

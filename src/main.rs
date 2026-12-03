@@ -232,6 +232,8 @@ const DIAG_EVERY: Duration = Duration::from_secs(5 * 60);
 const ZOOM_STEPS: &[u32] = &[25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500];
 
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+/// Jumlah pemecahan tantangan Anubis yang sedang berjalan (maks. 2).
+static ANUBIS_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn data_dir() -> &'static Path {
     DATA_DIR.get().map(PathBuf::as_path).unwrap_or(Path::new("."))
@@ -7353,11 +7355,24 @@ setTimeout(function(){location.reload();},0);return "dimuat";
             }
             "anubis" => {
                 // Tantangan anti-bot Anubis: hitung di thread latar dengan semua inti CPU.
+                // Batasi jumlah pemecahan bersamaan: pesan ini bisa dikirim halaman mana pun,
+                // dan tiap pemecahan memakai sampai 16 thread (halaman jahat bisa menghabiskan CPU).
+                if ANUBIS_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::AcqRel) >= 2 {
+                    ANUBIS_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    return false;
+                }
                 let data = msg["data"].as_str().unwrap_or("").to_string();
                 let diff = msg["difficulty"].as_u64().unwrap_or(0) as u32;
                 let p = self.proxy.clone();
                 log(&format!("Anubis: tantangan kesulitan {diff} di {}", host_of(&current_url).unwrap_or_default()));
                 std::thread::spawn(move || {
+                    struct Done;
+                    impl Drop for Done {
+                        fn drop(&mut self) {
+                            ANUBIS_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        }
+                    }
+                    let _done = Done;
                     let t0 = Instant::now();
                     if let Some((hash, nonce)) = anubis::solve(&data, diff) {
                         log(&format!("Anubis: terpecahkan dalam {} ms (nonce {nonce})", t0.elapsed().as_millis()));
@@ -7372,6 +7387,11 @@ setTimeout(function(){location.reload();},0);return "dimuat";
             "paste" => {
                 // Paksa tempel (Alt+Shift+V): masukkan teks clipboard tanpa event paste,
                 // sehingga situs yang melarang tempel tidak bisa menolaknya.
+                // Pesan ini bisa dikirim halaman mana pun lewat chrome.webview.postMessage,
+                // jadi clipboard hanya dibaca saat kombinasi tombolnya benar-benar ditekan.
+                if !win::paste_hotkey_down() {
+                    return false;
+                }
                 if let (Some(text), Some(wv)) = (win::read_clipboard(), &self.tabs[i].webview) {
                     let t = serde_json::to_string(&text).unwrap_or_default();
                     let _ = wv.evaluate_script(&format!("window.__ovnerForcePaste && __ovnerForcePaste({t})"));
