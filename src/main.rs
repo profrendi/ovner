@@ -674,7 +674,7 @@ enum UserEvent {
     /// Kejadian DevTools dari tab yang sedang direkam: (tab, nama, JSON).
     Problem(u64, String, String),
     /// Daftar cookie situs (Network.getCookies) yang harus dihapus: (domain dasar, JSON).
-    DeleteCookies(String, String),
+    DeleteCookies(u64, String, String),
     /// Pop-up window.open sudah dibuat sebagai WebView: jadikan tab.
     PopupReady,
     /// Codec yang sedang diputar tab YouTube aktif jendela `.0` (JSON dari getStatsForNerds).
@@ -2429,11 +2429,7 @@ impl App {
         self.render();
     }
 
-    fn close_tab(&mut self, i: usize) {
-        if i >= self.tabs.len() {
-            return;
-        }
-        let t = self.tabs.remove(i);
+    fn record_closed_tab(&mut self, t: Tab) {
         if self.split == Some(t.id) {
             self.split = None;
         }
@@ -2448,6 +2444,24 @@ impl App {
         if heavy {
             self.heavy_tab_gone();
         }
+    }
+
+    fn close_other_tabs(&mut self, keep: usize) {
+        let kept = self.tabs.remove(keep);
+        let removed = std::mem::replace(&mut self.tabs, vec![kept]);
+        self.active = 0;
+        self.split = None;
+        for t in removed {
+            self.record_closed_tab(t);
+        }
+    }
+
+    fn close_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let t = self.tabs.remove(i);
+        self.record_closed_tab(t);
         if self.tabs.is_empty() {
             // Seperti Brave: menutup tab terakhir menutup jendela (ke tray atau keluar).
             // Tab baru disiapkan supaya jendela tidak kosong saat dibuka lagi.
@@ -3680,7 +3694,7 @@ setTimeout(function(){location.reload();},0);return "dimuat";
                         // Semua koneksi ke mirror yang sama (yang menjawab uji ini). Server seperti
                         // mirror Parrot/SourceForge mengalihkan tiap permintaan ke mirror berbeda.
                         if let Some(u) = pr.url {
-                            req.url = u;
+                            req.redirect_to(u);
                         }
                         req.if_range = pr.validator;
                         pr.total
@@ -6848,7 +6862,9 @@ setTimeout(function(){location.reload();},0);return "dimuat";
                 origins.push(o);
             }
         }
-        let Some(wv) = self.all_tabs().find_map(|t| t.webview.as_ref()) else { return };
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let Some(wv) = tab.webview.as_ref() else { return };
+        let tab_id = tab.id;
         for o in &origins {
             let p = json!({"origin": o, "storageTypes": "all"}).to_string();
             win::cdp(wv, "Storage.clearDataForOrigin", &p);
@@ -6857,7 +6873,7 @@ setTimeout(function(){location.reload();},0);return "dimuat";
         let p = json!({"urls": origins}).to_string();
         let proxy = self.proxy.clone();
         let b2 = base.clone();
-        win::cdp_call(wv, "Network.getCookies", &p, move |r| send(&proxy, UserEvent::DeleteCookies(b2, r)));
+        win::cdp_call(wv, "Network.getCookies", &p, move |r| send(&proxy, UserEvent::DeleteCookies(tab_id, b2, r)));
         log(&format!("data situs dihapus: {base} ({} origin)", origins.len()));
         #[cfg(not(windows))]
         self.reload_site(&base);
@@ -7678,10 +7694,7 @@ setTimeout(function(){location.reload();},0);return "dimuat";
                 if let Some(sess) = msg["idx"].as_u64().and_then(|k| self.sessions.get(k as usize)).cloned() {
                     if kind == "session-replace" {
                         // Seperti "Clear the Deck": tab lain ditutup, lalu sesi dibuka.
-                        let keep = self.tabs[i].id;
-                        self.tabs.retain(|t| t.id == keep);
-                        self.active = 0;
-                        self.split = None;
+                        self.close_other_tabs(i);
                     }
                     // Tab sesi dibuka tidur (dimuat saat diklik) supaya hemat RAM.
                     for st in &sess.tabs {
@@ -8913,9 +8926,7 @@ setTimeout(function(){location.reload();},0);return "dimuat";
             }
             "tab-close-others" => {
                 if let Some(j) = tab_target {
-                    let keep = self.tabs[j].id;
-                    self.tabs.retain(|t| t.id == keep);
-                    self.active = 0;
+                    self.close_other_tabs(j);
                     self.activate(0);
                 }
             }
@@ -9420,6 +9431,9 @@ impl App {
             w.window.set_visible(false);
             drop(w);
         }
+        self.menu_win.set(self.win_no);
+        self.z_order.clear();
+        self.z_order.push(self.win_no);
         if moved.is_empty() {
             return;
         }
@@ -9922,17 +9936,32 @@ fn main() {
         background_update_check(proxy.clone(), &settings, 20);
     }
 
-    let window = Rc::new(build_window(&event_loop, &settings.theme, !args.tray, !args.tray, (1280.0, 800.0), None).expect("jendela Ovner"));
+    let window = match build_window(&event_loop, &settings.theme, !args.tray, !args.tray, (1280.0, 800.0), None) {
+        Ok(window) => Rc::new(window),
+        Err(e) => {
+            logging::log_now(&format!("gagal membuat jendela Ovner: {e}"));
+            std::process::exit(1);
+        }
+    };
 
     let menus = build_menus(lang);
-    let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menus.tray.clone()))
-        .with_tooltip(format!("Ovner {}", update::display_version()))
-        .with_icon(tray_icon::Icon::from_rgba(icon::rgba(32), 32, 32).expect("ikon tray"))
-        .with_menu_on_left_click(false)
-        .build()
-        .map_err(|e| log(&format!("tray: {e}")))
-        .ok();
+    let tray = tray_icon::Icon::from_rgba(icon::rgba(32), 32, 32)
+        .map_err(|e| log(&format!("ikon tray: {e}")))
+        .ok()
+        .and_then(|icon| {
+            TrayIconBuilder::new()
+                .with_menu(Box::new(menus.tray.clone()))
+                .with_tooltip(format!("Ovner {}", update::display_version()))
+                .with_icon(icon)
+                .with_menu_on_left_click(false)
+                .build()
+                .map_err(|e| log(&format!("tray: {e}")))
+                .ok()
+        });
+    let start_in_tray = args.tray && tray.is_some();
+    if args.tray && !start_in_tray {
+        window.set_visible(true);
+    }
 
     usage::set_user_data_dir(&data_dir().join("WebView2"));
     let mut args_str = settings.browser_args();
@@ -10113,7 +10142,7 @@ fn main() {
         menus,
         menu_tab: None,
         _tray: tray,
-        in_tray: args.tray,
+        in_tray: start_in_tray,
         background: false,
         next_trim: None,
         trim_force: false,
@@ -10220,7 +10249,7 @@ fn main() {
             app.want_windows.push(WinRequest { tabs, active: w.active, private: false, pos: None, maximized: false, from: 0, focus: false });
         }
     }
-    if args.tray {
+    if start_in_tray {
         // Mulai di tray: tidak ada tab yang dimuat sampai jendela dibuka.
         app.active = first;
         app.background = true;
@@ -10576,9 +10605,9 @@ fn main() {
                 }
                 UserEvent::DlDialog(tab) => app.on_default_dl_dialog(tab),
                 UserEvent::Problem(id, name, json_text) => app.on_problem(id, &name, &json_text),
-                UserEvent::DeleteCookies(base, json_text) => {
+                UserEvent::DeleteCookies(tab_id, base, json_text) => {
                     let v: Value = serde_json::from_str(&json_text).unwrap_or_default();
-                    if let Some(wv) = app.all_tabs().find_map(|t| t.webview.as_ref()) {
+                    if let Some(wv) = app.all_tabs().find(|t| t.id == tab_id).and_then(|t| t.webview.as_ref()) {
                         let mut n = 0;
                         for c in v["cookies"].as_array().into_iter().flatten() {
                             let domain = c["domain"].as_str().unwrap_or("").trim_start_matches('.');
@@ -10609,7 +10638,13 @@ fn main() {
                     match kind {
                         win::ProcFail::Browser => {
                             // Seluruh mesin berhenti: buka ulang Ovner dengan tab yang sama.
-                            restart = true;
+                            if args.restarted && app.started.elapsed() < Duration::from_secs(60) {
+                                log("mesin kembali mati dalam satu menit; buka ulang otomatis dihentikan");
+                                app.save_downloads();
+                                quit = true;
+                            } else {
+                                restart = true;
+                            }
                         }
                         win::ProcFail::Render => {
                             if let Some(i) = app.tab_index(id) {
