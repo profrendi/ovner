@@ -4966,7 +4966,10 @@ setTimeout(function(){location.reload();},0);return "dimuat";
             }
         };
         let conns = self.settings.borrow().dl_connections as usize;
-        let target = dlengine::unique_path(Path::new(&path));
+        // free_download_path, bukan dlengine::unique_path: yang terakhir hanya melihat berkas akhir,
+        // sehingga dua unduhan bernama sama yang berjalan bersamaan mendapat `.ovnerpart` yang sama
+        // dan yang kedua mengosongkannya (truncate) di tengah unduhan pertama.
+        let target = free_download_path(Path::new(&path));
         let p = self.proxy.clone();
         match dlengine::start(req.clone(), &target, total, conns, move |u| send(&p, UserEvent::DlUpdate(id, u))) {
             Ok(job) => {
