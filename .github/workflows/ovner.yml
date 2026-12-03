@@ -1,8 +1,9 @@
-# Build Ovner (browser WebView2) untuk Windows dan terbitkan rilisnya, dua kanal:
-# - Stabil: setiap versi baru di Cargo.toml yang di-push ke main menjadi rilis `ovner-vX.Y.Z`.
-# - Nightly: setiap push ke main memperbarui prarilis `ovner-nightly`.
-# Keduanya berisi Ovner-Setup.exe, Ovner-Portable.zip, dan ovner-latest.json (dibaca fitur
-# update otomatis Ovner sesuai kanal yang dipilih di Pengaturan).
+# Build Ovner (browser WebView2) untuk Windows dan terbitkan rilisnya. Satu versi saja:
+# setiap push ke main yang lolos uji menjadi rilis `ovner-vX.Y.Z`. Versinya naik otomatis
+# (patch +1 dari rilis terakhir, atau versi di Cargo.toml bila sengaja dinaikkan lebih tinggi),
+# lalu Cargo.toml/Cargo.lock di main ikut diperbarui supaya kode, GitHub, dan aplikasi sama.
+# Rilis berisi Ovner-Setup.exe, Ovner-Portable.zip, dan ovner-latest.json (dibaca fitur update
+# otomatis Ovner).
 name: Ovner
 
 on:
@@ -74,13 +75,40 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # Push ke main: tentukan versi rilis berikutnya dan tulis ke Cargo.toml sebelum build,
+      # supaya exe, ovner-latest.json, dan tag rilis memakai nomor yang sama.
+      - name: Tentukan versi
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $repo = "${{ github.repository }}"
+          # Jalankan ulang run lama setelah main bergerak tidak boleh menerbitkan kode lama
+          # sebagai versi yang lebih baru.
+          $head = gh api "repos/$repo/commits/main" --jq .sha
+          if ($head -ne "${{ github.sha }}") {
+            "main sudah di $head, bukan ${{ github.sha }}: run ini tidak menerbitkan rilis."
+            "OVNER_RELEASE=0" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+            exit 0
+          }
+          function Get-Ver($s) { if ($s -match '(\d+)\.(\d+)\.(\d+)') { [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" } }
+          $cargo = Get-Ver ((Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value)
+          $tags = gh release list --repo $repo --limit 200 --json tagName --jq '.[].tagName' | Where-Object { $_ -match '^ovner-v\d+\.\d+\.\d+$' }
+          $last = $tags | ForEach-Object { Get-Ver $_ } | Sort-Object -Descending | Select-Object -First 1
+          if (-not $last) { $last = [version]"0.0.0" }
+          $next = if ($cargo -gt $last) { $cargo } else { [version]"$($last.Major).$($last.Minor).$($last.Build + 1)" }
+          $ver = "$($next.Major).$($next.Minor).$($next.Build)"
+          "Rilis terakhir $last, Cargo.toml $cargo → versi baru $ver"
+          $toml = Get-Content -Raw Cargo.toml
+          $toml = ([regex]'(?m)^version\s*=\s*"[^"]+"').Replace($toml, "version = `"$ver`"", 1)
+          [IO.File]::WriteAllText("$PWD/Cargo.toml", $toml)
+          "OVNER_RELEASE=1" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
       - name: Uji
         run: cargo test
 
       - name: Build
-        env:
-          OVNER_BUILD: ${{ github.run_number }}
-          OVNER_CHANNEL: stable
         run: cargo build --release
 
       # Runtime Visual C++ sudah ditanam di exe (crt-static, lihat .cargo/config.toml), jadi Ovner
@@ -134,7 +162,7 @@ jobs:
           path: ${{ runner.temp }}/ovner-hasil-*
           if-no-files-found: warn
 
-      - name: Kemas (stabil)
+      - name: Kemas
         shell: pwsh
         env:
           # Kunci privat Ed25519 penanda tangan update (lihat examples/sign_update.rs).
@@ -166,73 +194,62 @@ jobs:
           '@ | Set-Content package.ps1
           ./package.ps1 dist "ovner-v$ver" $ver ${{ github.run_number }}
 
-      - name: Build dan kemas (nightly)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        shell: pwsh
-        env:
-          OVNER_BUILD: ${{ github.run_number }}
-          OVNER_CHANNEL: nightly
-          OVNER_SIGN_KEY: ${{ secrets.OVNER_SIGN_KEY }}
-        run: |
-          cargo build --release
-          if ($LASTEXITCODE -ne 0) { throw "Build nightly gagal" }
-          ./package.ps1 dist-nightly ovner-nightly $env:OVNER_VERSION ${{ github.run_number }}
-
       - uses: actions/upload-artifact@v4
         with:
           name: ovner-windows
           path: dist/*
 
       - name: Rilis otomatis
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && env.OVNER_RELEASE == '1'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $repo = "${{ github.repository }}"
           $tag = "ovner-v$env:OVNER_VERSION"
-          gh release view $tag --repo "${{ github.repository }}" *> $null
-          if ($LASTEXITCODE -eq 0) {
-            "Rilis $tag sudah ada, dilewati. Naikkan versi di Cargo.toml untuk rilis baru."
-            exit 0
-          }
+          gh release view $tag --repo $repo *> $null
+          if ($LASTEXITCODE -eq 0) { throw "Rilis $tag sudah ada; versi seharusnya sudah dinaikkan otomatis." }
+          $global:LASTEXITCODE = 0
           $notes = git log -1 --pretty=%B | Where-Object { $_ -notmatch '^(Co-Authored-By|Claude-Session):' }
           ($notes -join "`n").Trim() | Set-Content -Encoding utf8NoBOM release-notes.md
+
+          # Simpan nomor versi baru ke main (push dengan token Actions tidak memicu run baru).
+          $target = "${{ github.sha }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          git commit -m "Versi $env:OVNER_VERSION [skip ci]"
+          if ($LASTEXITCODE -eq 0) {
+            git push origin HEAD:main
+            if ($LASTEXITCODE -eq 0) { $target = (git rev-parse HEAD).Trim() }
+            else { "PERINGATAN: main sudah bergerak, nomor versi di Cargo.toml diperbarui oleh rilis berikutnya." }
+          }
+          $global:LASTEXITCODE = 0
+
           gh release create $tag dist/Ovner-Setup.exe dist/Ovner-Portable.zip dist/ovner-latest.json `
-            --repo "${{ github.repository }}" `
-            --target "${{ github.sha }}" `
+            --repo $repo `
+            --target $target `
             --title "Ovner $env:OVNER_VERSION" `
             --notes-file release-notes.md `
             --latest
           if ($LASTEXITCODE -ne 0) { throw "Gagal membuat rilis $tag" }
           "Rilis $tag diterbitkan."
 
-      - name: Rilis nightly
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $repo = "${{ github.repository }}"
-          # Prarilis lama dibuang lalu dibuat ulang, supaya tag menunjuk commit terbaru.
+          # Jembatan untuk pengguna lama yang dulu memilih kanal Nightly: aplikasi lama mereka
+          # membaca ovner-nightly/ovner-latest.json. Berkas yang sama dengan rilis di atas
+          # (menunjuk Ovner-Setup.exe rilis ini) dipasang di sana, jadi mereka pindah ke versi
+          # tunggal ini pada update berikutnya. Boleh dihapus setelah 31 Januari 2027.
           gh release delete ovner-nightly --repo $repo --cleanup-tag --yes *> $null
-          # Sisa rilis "nightly" Lumen dari masa repo ini masih berisi Lumen.
           gh release delete nightly --repo $repo --cleanup-tag --yes *> $null
           $global:LASTEXITCODE = 0
-          $subject = git log -1 --pretty=%s
-          @"
-          Build nightly #${{ github.run_number }} dari commit ${{ github.sha }}.
-
-          $subject
-
-          Pilih kanal Nightly di Pengaturan → Sistem → Kanal update agar Ovner memperbarui diri dari sini.
-          Choose the Nightly channel in Settings → System → Update channel to auto-update from here.
-          "@ | Set-Content -Encoding utf8NoBOM nightly-notes.md
-          gh release create ovner-nightly dist-nightly/Ovner-Setup.exe dist-nightly/Ovner-Portable.zip dist-nightly/ovner-latest.json `
+          "Bukan rilis terpisah: hanya mengarahkan Ovner versi lama (kanal Nightly) ke rilis $tag. Not a separate build: it moves old Nightly-channel installs to $tag." |
+            Set-Content -Encoding utf8NoBOM bridge-notes.md
+          gh release create ovner-nightly dist/ovner-latest.json `
             --repo $repo `
-            --target "${{ github.sha }}" `
-            --title "Ovner nightly $env:OVNER_VERSION (build ${{ github.run_number }})" `
-            --notes-file nightly-notes.md `
+            --target $target `
+            --title "Ovner (lama: kanal Nightly) → $env:OVNER_VERSION" `
+            --notes-file bridge-notes.md `
             --prerelease `
             --latest=false
-          if ($LASTEXITCODE -ne 0) { throw "Gagal membuat rilis nightly" }
-          "Rilis nightly diterbitkan."
+          if ($LASTEXITCODE -ne 0) { "PERINGATAN: jembatan ovner-nightly gagal dibuat." }
+          $global:LASTEXITCODE = 0

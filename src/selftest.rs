@@ -159,7 +159,7 @@ fn used_by(key: &str) -> &'static str {
         "tab_anatomy" => "diagnostik — log [ram] anatomi",
         k if k.starts_with("yt_") => "codec YouTube — log [codec] (codec yang benar-benar diputar)",
         "list_remove_on_open" | "restore_tabs" => "daftar/sesi tab — log [sesi]",
-        "check_updates" | "update_channel" => "update — log [update]",
+        "check_updates" => "update — log [update]",
         "diagnostics" | "metrics" => "diagnostik — log [diag], folder metrics",
         "autostart" => "registri Windows (Run)",
         "close_to_tray" | "usage_overlay_app" | "usage_overlay_tab" | "vertical_tabs" | "bookmark_bar" | "home_button" | "theme" | "language" | "toolbar_css" => "tampilan Ovner (berlaku langsung)",
@@ -323,7 +323,7 @@ pub fn proofs(lines: &[String], counts: &std::collections::BTreeMap<String, u64>
     by_log(&["tts_engine"], &["[baca] baca keras dimulai"], "baca keras");
     by_log(&["auto_update_filters", "filter_update_hours"], &["[shields] daftar filter"], "daftar filter diperbarui");
     by_log(&["diagnostics"], &["catatan RAM"], "catatan RAM");
-    by_log(&["check_updates", "update_channel"], &["[update]"], "pemeriksaan update");
+    by_log(&["check_updates"], &["[update]"], "pemeriksaan update");
     by_log(&["restore_tabs"], &["[sesi]"], "sesi tab");
     if let Some(n) = counts.get("diblokir").filter(|n| **n > 0) {
         for k in ["block_ads", "blocking_mode", "cosmetic_filtering", "block_cookie_notices", "block_annoyances", "block_telemetry", "custom_rules", "custom_lists"] {
@@ -531,7 +531,7 @@ pub fn network_tests(data: &Path, lang_id: bool) -> Vec<Value> {
     });
     // Update: manifest terbaru + tanda tangannya diperiksa dengan kunci publik Ovner.
     let tmp2 = std::env::temp_dir().join("ovner-uji-update.json");
-    let r2 = crate::win::download(&crate::update::latest_url("stable"), &tmp2);
+    let r2 = crate::win::download(&crate::update::latest_url(), &tmp2);
     let body = std::fs::read_to_string(&tmp2).unwrap_or_default();
     let _ = std::fs::remove_file(&tmp2);
     let man: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
@@ -705,7 +705,7 @@ mod sample {
         let mut tests = vec![super::item("Tab & tidur", "3 tab hidup dari 9", "info", "youtube.com — dilindungi: memutar suara · 420 MB\naas.awi.co.id/AMS — hidup (slot N tab terakhir / tidur dalam ±2 menit)")];
         tests.extend(super::offline_tests(&data, &s));
         let rows = super::setting_rows(&s, &s.browser_args(), &super::Special::new());
-        let r = serde_json::json!({"version": "0.8.22", "channel": "stable", "tests": tests, "settingRows": rows, "diagState": "2026-11-19 14:02:11",
+        let r = serde_json::json!({"version": "0.8.22", "tests": tests, "settingRows": rows, "diagState": "2026-11-19 14:02:11",
             "counts": {"diblokir": 1234, "tab_ditidurkan": 12, "log_pdf": 3, "galat_subtitle": 1},
             "logCategories": crate::logging::CATEGORIES,
             "log": ["2026-11-19 13:31:05.120 INFO       [pdf] PDF ditampilkan di tab: 40 KB", "2026-11-19 13:32:05.120 GALAT      [subtitle] subtitle gagal: HTTP 429", "2026-11-19 13:33:05.120 PERINGATAN [ram] hasil rapikan: memantul"],

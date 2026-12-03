@@ -522,7 +522,7 @@ static STARTUP_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 
 fn log_start_header(exe: &Path, portable: bool, tray: bool, s: &Settings) {
     let ver = update::display_version();
-    log(&format!("[sistem] ==== Ovner {ver} mulai (portabel: {portable}, terpasang: {}, tray: {tray}, kanal: {}) ====", install::is_installed_copy(exe) || install::is_machine_copy(exe), s.update_channel));
+    log(&format!("[sistem] ==== Ovner {ver} mulai (portabel: {portable}, terpasang: {}, tray: {tray}) ====", install::is_installed_copy(exe) || install::is_machine_copy(exe)));
     let (total, avail) = win::mem_status().unwrap_or((0, 0));
     log(&format!(
         "[sistem] {} · WebView2 {} · CPU {} ({} inti logis) · RAM {} MB, tersedia {} MB",
@@ -5828,7 +5828,7 @@ setTimeout(function(){location.reload();},0);return "dimuat";
                 let due = UPDATE_RETRY.load(std::sync::atomic::Ordering::Relaxed) || self.last_update_check.elapsed() >= Duration::from_secs(6 * 3600);
                 if due && s.check_updates && cfg!(windows) {
                     self.last_update_check = Instant::now();
-                    background_update_check(self.proxy.clone(), &s, 0);
+                    background_update_check(self.proxy.clone(), 0);
                 }
             }
         }
@@ -6139,7 +6139,6 @@ setTimeout(function(){location.reload();},0);return "dimuat";
         let exe = std::env::current_exe().unwrap_or_default();
         json!({
             "version": update::display_version(),
-            "channel": s.update_channel,
             "engine": wry::webview_version().unwrap_or_else(|_| "?".into()),
             "engineLatest": versions::cached_latest(&dir).unwrap_or_default(),
             "components": versions::COMPONENTS,
@@ -8544,8 +8543,8 @@ setTimeout(function(){location.reload();},0);return "dimuat";
     fn check_update_now(&self) {
         let p = self.proxy.clone();
         let dir = data_dir().to_path_buf();
-        let (channel, lang) = (self.settings.borrow().update_channel.clone(), self.lang);
-        std::thread::spawn(move || match update::check_and_stage(&dir, &channel) {
+        let lang = self.lang;
+        std::thread::spawn(move || match update::check_and_stage(&dir) {
             Ok(Some(v)) => send(&p, UserEvent::UpdateReady(v)),
             Ok(None) => send(&p, UserEvent::UpdateInfo(t(lang, "d.up_to_date").into())),
             Err(e) => send(&p, UserEvent::UpdateInfo(tf(lang, "d.update_failed", &[("e", &e)]))),
@@ -8975,12 +8974,11 @@ fn nav_state(wv: &WebView) -> (bool, bool) {
 static UPDATE_RETRY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Cek update Ovner dan versi WebView2 terbaru di latar (setelah `delay` detik).
-fn background_update_check(p: EventLoopProxy<UserEvent>, s: &Settings, delay: u64) {
+fn background_update_check(p: EventLoopProxy<UserEvent>, delay: u64) {
     let dir = data_dir().to_path_buf();
-    let channel = s.update_channel.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(delay));
-        match update::check_and_stage(&dir, &channel) {
+        match update::check_and_stage(&dir) {
             Ok(Some(v)) => {
                 UPDATE_RETRY.store(false, std::sync::atomic::Ordering::Relaxed);
                 log(&format!("update {v} siap"));
@@ -9936,7 +9934,7 @@ fn main() {
     let blocker = Rc::new(RefCell::new(Blocker::new(cached.unwrap_or_else(blocker::builtin_engine), full, data_dir())));
     start_filter_update(proxy.clone(), settings.clone());
     if settings.check_updates && cfg!(windows) {
-        background_update_check(proxy.clone(), &settings, 20);
+        background_update_check(proxy.clone(), 20);
     }
 
     let window = match build_window(&event_loop, &settings.theme, !args.tray, !args.tray, (1280.0, 800.0), None) {
