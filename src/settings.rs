@@ -219,7 +219,8 @@ pub struct Settings {
     /// Catat alamat video/audio yang dimuat halaman (HLS .m3u8, DASH .mpd, MP4/WebM), seperti
     /// IDM/Mister Download Manager, untuk diunduh bila yt-dlp tidak mengenali halamannya.
     pub video_sniff: bool,
-    /// Cari lokasi server unduhan (negara/kota/penyedia) lewat ipwho.is.
+    /// Cari lokasi server unduhan (negara/kota/penyedia) lewat ipwho.is. Mati secara bawaan:
+    /// alamat IP server yang dikunjungi dan lokasi pengguna dikirim ke pihak ketiga.
     pub dl_server_info: bool,
     /// PDF besar langsung diunduh, tidak dibuka di penampil PDF bawaan.
     pub pdf_download: bool,
@@ -448,7 +449,7 @@ impl Default for Settings {
             tts_rate: 100,
             tts_azure_key: String::new(),
             tts_azure_region: "southeastasia".into(),
-            dl_server_info: true,
+            dl_server_info: false,
             pdf_download: true,
             pdf_download_mb: 5,
             pdf_unknown: "measure".into(),
