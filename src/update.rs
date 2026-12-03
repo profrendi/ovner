@@ -66,17 +66,13 @@ pub fn verify_signature(version: &str, build: u64, sha256: &str, sig_b64: &str) 
     Ok(true)
 }
 
-/// Sejak update bertanda tangan pertama kali terlihat, update tanpa tanda tangan ditolak
-/// (menghapus tanda tangan dari ovner-latest.json tidak bisa dipakai untuk menurunkan keamanan).
-fn check_signed(data_dir: &Path, version: &str, build: u64, sha256: &str, sig: &str) -> Result<(), String> {
-    let flag = data_dir.join("update-signed.flag");
+/// Setiap update wajib bertanda tangan sah. Semua rilis sejak 0.8.13 ditandatangani CI, jadi
+/// update tanpa tanda tangan selalu ditolak (dulu diterima sampai tanda tangan pertama terlihat,
+/// sehingga instalasi baru bisa disusupi update palsu).
+fn check_signed(version: &str, build: u64, sha256: &str, sig: &str) -> Result<(), String> {
     match verify_signature(version, build, sha256, sig)? {
-        true => {
-            let _ = std::fs::write(&flag, version);
-            Ok(())
-        }
-        false if flag.exists() => Err("update tidak bertanda tangan, dibatalkan".into()),
-        false => Ok(()),
+        true => Ok(()),
+        false => Err("update tidak bertanda tangan, dibatalkan".into()),
     }
 }
 
@@ -128,7 +124,7 @@ pub fn check_and_stage(data_dir: &Path) -> Result<Option<String>, String> {
         return Err("URL update tidak dikenal, dibatalkan".into());
     }
     // Tanda tangan diperiksa sebelum mengunduh: sha256 yang dicocokkan nanti ikut ditandatangani.
-    check_signed(data_dir, &latest.version, latest.build, &latest.sha256, &latest.sig)?;
+    check_signed(&latest.version, latest.build, &latest.sha256, &latest.sig)?;
     // Instalasi Program Files: folder exe tidak bisa ditulis tanpa admin. Simpan update di
     // folder data; dipasang dengan izin admin saat Ovner dibuka ulang (apply_machine_update).
     let machine = crate::install::is_machine_copy(&exe);
@@ -219,12 +215,9 @@ mod tests {
         assert!(verify_signature("0.8.14", 99, "abcdef0123", sig).is_err(), "versi lain");
         assert!(verify_signature("0.8.13", 99, "abcdef0124", sig).is_err(), "sha256 lain");
         assert_eq!(verify_signature("0.8.13", 99, "abcdef0123", ""), Ok(false));
-        let dir = std::env::temp_dir().join(format!("ovner-sig-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert!(check_signed(&dir, "0.8.13", 99, "abcdef0123", "").is_ok(), "belum pernah bertanda tangan");
-        assert!(check_signed(&dir, "0.8.13", 99, "abcdef0123", sig).is_ok());
-        assert!(check_signed(&dir, "0.8.14", 100, "ff", "").is_err(), "setelah bertanda tangan, wajib");
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(check_signed("0.8.13", 99, "abcdef0123", sig).is_ok());
+        assert!(check_signed("0.8.13", 99, "abcdef0123", "").is_err(), "tanpa tanda tangan selalu ditolak");
+        assert!(check_signed("0.8.14", 100, "ff", sig).is_err(), "tanda tangan milik rilis lain");
     }
 
     #[test]
