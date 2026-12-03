@@ -391,14 +391,19 @@ pub fn ensure_tools(data: &Path, needs: Needs, note: &dyn Fn(&str)) -> Result<()
         if stale {
             note("yt-dlp (memperbarui)");
             let mut cmd = Command::new(&y);
-            cmd.arg("-U").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-            hide_window(&mut cmd);
-            match cmd.output() {
-                Ok(o) => {
-                    let out = String::from_utf8_lossy(&o.stdout);
-                    crate::log(&format!("yt-dlp -U: {}", out.lines().last().unwrap_or("").trim()));
+            cmd.arg("-U");
+            // Dibatasi waktunya: TOOLS_LOCK dipegang selama ini, jadi -U yang macet (jaringan
+            // buntu) dulu membuat semua unduhan video berikutnya menunggu selamanya.
+            match output_within(cmd, std::time::Duration::from_secs(180)) {
+                Ok(out) => crate::log(&format!("yt-dlp -U: {}", out.lines().last().unwrap_or("").trim())),
+                Err(e) => {
+                    crate::log(&format!("yt-dlp -U gagal: {e}"));
+                    // Dihentikan di tengah penggantian exe: yt-dlp bisa rusak. Hapus supaya
+                    // diunduh ulang utuh pada pemakaian berikutnya.
+                    if runs(&y, "--version").is_err() {
+                        let _ = std::fs::remove_file(&y);
+                    }
                 }
-                Err(e) => crate::log(&format!("yt-dlp -U gagal: {e}")),
             }
             let _ = std::fs::write(&mark, b"1");
         }
@@ -660,17 +665,133 @@ pub fn parse_line(line: &str) -> Option<Event> {
     None
 }
 
-/// Proses yt-dlp yang berjalan (untuk dibatalkan).
+/// Pohon proses (Job Object Windows). `Child::kill` hanya mematikan proses langsung, padahal
+/// yt-dlp.exe (PyInstaller) menjalankan dirinya lagi sebagai proses anak, dan yt-dlp sendiri
+/// menjalankan ffmpeg. Tanpa ini "Batal" membiarkan unduhan berjalan terus di latar, dan pipa
+/// keluarannya tetap terbuka sehingga Ovner tidak pernah melaporkan "dibatalkan".
+#[cfg(windows)]
+struct Tree(isize);
+
+#[cfg(windows)]
+impl Tree {
+    /// `kill_on_close`: seluruh pohon ikut mati saat `Tree` dilepas, termasuk saat Ovner tertutup
+    /// atau crash (Windows menutup handle-nya), jadi tidak ada yt-dlp yatim yang terus mengunduh.
+    fn new(kill_on_close: bool) -> Option<Tree> {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        unsafe {
+            let h = CreateJobObjectW(None, windows::core::PCWSTR::null()).ok()?;
+            if kill_on_close {
+                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let size = std::mem::size_of_val(&info) as u32;
+                if SetInformationJobObject(h, JobObjectExtendedLimitInformation, &info as *const _ as *const std::ffi::c_void, size).is_err() {
+                    let _ = CloseHandle(h);
+                    return None;
+                }
+            }
+            Some(Tree(h.0 as isize))
+        }
+    }
+
+    /// Masukkan `child` (dan semua proses yang nanti dibuatnya) ke pohon ini.
+    fn add(&self, child: &Child) {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+        unsafe {
+            let _ = AssignProcessToJobObject(HANDLE(self.0 as *mut _), HANDLE(child.as_raw_handle()));
+        }
+    }
+
+    fn kill(&self) {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::TerminateJobObject;
+        unsafe {
+            let _ = TerminateJobObject(HANDLE(self.0 as *mut _), 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Tree {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        unsafe {
+            let _ = CloseHandle(HANDLE(self.0 as *mut _));
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct Tree;
+
+#[cfg(not(windows))]
+impl Tree {
+    fn new(_kill_on_close: bool) -> Option<Tree> {
+        None
+    }
+    fn add(&self, _child: &Child) {}
+    fn kill(&self) {}
+}
+
+/// Jalankan `cmd` paling lama `limit`; lewat dari itu seluruh pohon prosesnya dimatikan.
+/// Ok(stdout) bila selesai tepat waktu (kode keluar tidak diperiksa, seperti `output()`).
+fn output_within(mut cmd: Command, limit: std::time::Duration) -> Result<String, String> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    hide_window(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    // Tanpa kill_on_close: proses pembersih yang sengaja ditinggalkan alat (mis. yt-dlp -U
+    // menghapus exe lama setelah keluar) tidak ikut mati saat fungsi ini selesai.
+    let tree = Tree::new(false);
+    if let Some(t) = &tree {
+        t.add(&child);
+    }
+    let out = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut o) = out {
+            let _ = std::io::Read::read_to_end(&mut o, &mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() < limit => std::thread::sleep(std::time::Duration::from_millis(200)),
+            _ => {
+                if let Some(t) = &tree {
+                    t.kill();
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                // Pembaca tidak ditunggu: bisa saja masih ada cucu yang memegang pipanya.
+                return Err(format!("tidak selesai dalam {} detik, dihentikan", limit.as_secs()));
+            }
+        }
+    }
+    Ok(reader.join().unwrap_or_default())
+}
+
+/// Proses yt-dlp yang berjalan (untuk dibatalkan), beserta pohon prosesnya.
 #[derive(Clone)]
-pub struct Job(Arc<Mutex<Option<Child>>>, Arc<std::sync::atomic::AtomicBool>);
+pub struct Job(Arc<Mutex<Option<Child>>>, Arc<std::sync::atomic::AtomicBool>, Option<Arc<Tree>>);
 
 impl Job {
-    fn new(child: Option<Child>) -> Job {
-        Job(Arc::new(Mutex::new(child)), Arc::new(std::sync::atomic::AtomicBool::new(false)))
+    fn new(child: Option<Child>, tree: Option<Tree>) -> Job {
+        Job(Arc::new(Mutex::new(child)), Arc::new(std::sync::atomic::AtomicBool::new(false)), tree.map(Arc::new))
     }
 
     pub fn cancel(&self) {
         self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Pohon dulu (yt-dlp asli, ffmpeg), baru proses langsung. Urutan ini juga penting karena
+        // thread pengawas memegang kunci `self.0` selama menunggu proses keluar.
+        if let Some(t) = &self.2 {
+            t.kill();
+        }
         if let Some(c) = self.0.lock().unwrap().as_mut() {
             let _ = c.kill();
         }
@@ -908,6 +1029,9 @@ fn run_tool(mut cmd: Command, job: Option<&Job>) -> (bool, String) {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
     hide_window(&mut cmd);
     let Ok(mut child) = cmd.spawn() else { return (false, "alat tidak bisa dijalankan".into()) };
+    if let Some(t) = job.and_then(|j| j.2.as_deref()) {
+        t.add(&child);
+    }
     let (out, err) = (child.stdout.take(), child.stderr.take());
     let slot = job.map(|j| j.0.clone()).unwrap_or_else(|| Arc::new(Mutex::new(None)));
     *slot.lock().unwrap() = Some(child);
@@ -1263,8 +1387,12 @@ pub fn start(data: &Path, spec: &Spec, cb: impl Fn(Event) + Send + Sync + 'stati
         crate::log(&format!("yt-dlp {} → stream {} (halaman {}; header: {})", args_for(spec).join(" "), spec.source, spec.page, names.join(", ")));
     }
     let mut child = cmd.spawn().map_err(|e| format!("yt-dlp tidak bisa dijalankan: {e}"))?;
+    let tree = Tree::new(true);
+    if let Some(t) = &tree {
+        t.add(&child);
+    }
     let (out, err) = (child.stdout.take(), child.stderr.take());
-    let job = Job::new(Some(child));
+    let job = Job::new(Some(child), tree);
     let cb = Arc::new(cb);
     #[derive(Default)]
     struct Outcome {
